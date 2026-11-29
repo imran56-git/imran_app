@@ -68,7 +68,7 @@ class GroupService {
     }
   }
 
-  Future<Map<String, dynamic>> _fetchVerifiedTeacherMetadata(
+  Future> _fetchVerifiedTeacherMetadata(
       String teacherId, String fallbackName) async {
     bool isVerified = false;
     bool hasGoldenBadge = false;
@@ -315,7 +315,7 @@ class GroupService {
       'groupId': groupId,
       'senderId': senderId,
       'senderName': senderName ?? '',
-      'senderRole': senderRole ?? '',
+      'senderRole': senderRole ?? 'student',
       'content': message,
       'timestamp': isScheduled && scheduledAt != null
           ? Timestamp.fromDate(scheduledAt)
@@ -361,8 +361,8 @@ class GroupService {
       messageId: messageRef.id,
       senderId: senderId,
       receiverId: groupId,
-      senderName: senderName,
-      senderRole: senderRole,
+      senderName: senderName ?? '',
+      senderRole: senderRole ?? 'student',
       content: message,
       type: type,
       timestamp: DateTime.now(),
@@ -480,9 +480,13 @@ class GroupService {
       throw Exception('Only the group teacher can invite students.');
     }
 
+    final groupRef = _firestore.collection('groups').doc(groupId);
+    final groupDoc = await groupRef.get();
+    final String teacherName =
+        (groupDoc.data()?['teacherName'] ?? '').toString();
+
     final WriteBatch batch = _firestore.batch();
 
-    final groupRef = _firestore.collection('groups').doc(groupId);
     batch.update(groupRef, {
       'removedStudents': FieldValue.arrayRemove([invitedUserId]),
       'pendingRemovalNotices': FieldValue.arrayRemove([invitedUserId]),
@@ -509,7 +513,7 @@ class GroupService {
       'groupId': groupId,
       'groupName': groupName,
       'invitedBy': invitedByUserId,
-      'teacherName': teacherMeta['teacherName'],
+      'teacherName': teacherName,
       'status': 'pending',
       'sentAt': FieldValue.serverTimestamp(),
     });
@@ -1044,7 +1048,7 @@ class GroupService {
     });
   }
 
-  Future<Map<String, dynamic>> getGroupMembersWithPrivacy({
+  Future> getGroupMembersWithPrivacy({
     required String groupId,
     required String viewerId,
   }) async {
@@ -1076,7 +1080,7 @@ class GroupService {
       };
     }
 
-    final List<Map<String, dynamic>> studentsList = [];
+    final List> studentsList = [];
     final List<String> studentIds =
         group.members.where((id) => id != group.createdBy).toList();
 
@@ -1244,7 +1248,7 @@ class GroupService {
     });
   }
 
-  Stream<List<Map<String, dynamic>>> getPendingGroupNoticesStream(
+  Stream<List>> getPendingGroupNoticesStream(
       String userId) {
     if (userId.trim().isEmpty) return const Stream.empty();
     return _firestore
