@@ -359,9 +359,8 @@ class GroupService {
 
     final localMsg = MessageModel(
       messageId: messageRef.id,
-      groupId: groupId,
       senderId: senderId,
-      receiverId: '',
+      receiverId: groupId,
       senderName: senderName,
       senderRole: senderRole,
       content: message,
@@ -510,6 +509,7 @@ class GroupService {
       'groupId': groupId,
       'groupName': groupName,
       'invitedBy': invitedByUserId,
+      'teacherName': teacherMeta['teacherName'],
       'status': 'pending',
       'sentAt': FieldValue.serverTimestamp(),
     });
