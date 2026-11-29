@@ -53,7 +53,8 @@ class ChatService {
         hasOfficialParticipant;
   }
 
-  static bool isOfficialChatIdOrReceiver(String chatId, [String receiverId = '']) {
+  static bool isOfficialChatIdOrReceiver(String chatId,
+      [String receiverId = '']) {
     final cleanChatId = chatId.trim();
     final cleanReceiver = receiverId.trim();
     return cleanChatId.startsWith('official_desk_') ||
@@ -61,7 +62,7 @@ class ChatService {
         cleanReceiver == legacyOfficialSenderId;
   }
 
-  Future?> _safeDocData(
+  Future<Map<String, dynamic>?> _safeDocData(
       String collection, String docId) async {
     if (docId.trim().isEmpty) return null;
     try {
@@ -72,7 +73,7 @@ class ChatService {
   }
 
   bool _resolveIsVerified(
-    List?> sources, {
+    List<Map<String, dynamic>?> sources, {
     bool fallback = false,
   }) {
     bool hasAnySource = false;
@@ -89,7 +90,7 @@ class ChatService {
   }
 
   String _pickNonEmpty(
-    List?> sources,
+    List<Map<String, dynamic>?> sources,
     List<String> keys, {
     bool excludeGeneric = false,
   }) {
@@ -105,7 +106,7 @@ class ChatService {
     return '';
   }
 
-  Future?> getUserProfile(
+  Future<Map<String, dynamic>?> getUserProfile(
       String userId, bool isTeacher) async {
     if (userId.trim().isEmpty) return null;
     try {
@@ -281,7 +282,7 @@ class ChatService {
     });
   }
 
-  Stream> getUserStatusStream(
+  Stream<Map<String, dynamic>> getUserStatusStream(
       String userId, bool isTeacher) {
     if (userId.trim().isEmpty) {
       return Stream.value(
@@ -376,7 +377,7 @@ class ChatService {
         _safeDocData('users', cleanStudentId),
       ]);
 
-      final doc = results[0] as DocumentSnapshot>;
+      final doc = results[0] as DocumentSnapshot<Map<String, dynamic>>;
       final teacherData = results[1] as Map<String, dynamic>?;
       final teacherUserData = results[2] as Map<String, dynamic>?;
       final studentData = results[3] as Map<String, dynamic>?;
@@ -529,8 +530,11 @@ class ChatService {
     if (category == 'study_material') return '📖 Study Material: $message';
 
     if (type == 'album') {
-      final count = mediaUrls != null && mediaUrls.isNotEmpty ? mediaUrls.length : 2;
-      return cleanCaption.isNotEmpty ? '🖼️ $count Photos: $cleanCaption' : '🖼️ $count Photos';
+      final count =
+          mediaUrls != null && mediaUrls.isNotEmpty ? mediaUrls.length : 2;
+      return cleanCaption.isNotEmpty
+          ? '🖼️ $count Photos: $cleanCaption'
+          : '🖼️ $count Photos';
     }
     if (type == 'image') {
       return cleanCaption.isNotEmpty ? '📷 Photo: $cleanCaption' : '📷 Photo';
@@ -566,7 +570,13 @@ class ChatService {
           }
         }
       }
-      for (final key in const ['imageUrl', 'audioUrl', 'videoUrl', 'fileUrl', 'url']) {
+      for (final key in const [
+        'imageUrl',
+        'audioUrl',
+        'videoUrl',
+        'fileUrl',
+        'url'
+      ]) {
         final val = msg.mediaMetaData![key]?.toString();
         if (val != null && val.startsWith('http') && !urls.contains(val)) {
           urls.add(val);
@@ -968,10 +978,10 @@ class ChatService {
       return;
     }
 
-    final List<String> localOriginalPaths =
-        files.map((f) => f.path).toList();
+    final List<String> localOriginalPaths = files.map((f) => f.path).toList();
 
-    final uploadFutures = files.map((file) => _uploadFileToStorage(file, 'images'));
+    final uploadFutures =
+        files.map((file) => _uploadFileToStorage(file, 'images'));
     final List<String> uploadedUrls = await Future.wait(uploadFutures);
 
     await sendMessage(
@@ -1200,7 +1210,7 @@ class ChatService {
     }
 
     late final StreamController<List<MessageModel>> controller;
-    StreamSubscription<QuerySnapshot>>? firestoreSub;
+    StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? firestoreSub;
     StreamSubscription<List<MessageModel>>? localSub;
 
     controller = StreamController<List<MessageModel>>(
@@ -1239,7 +1249,8 @@ class ChatService {
                 await deleteFirebaseStorageFilesSafe(mediaUrls);
                 await doc.reference.delete().catchError((_) {});
               } else if (msg.senderId == _currentUserId) {
-                final alreadyHas = await _localStorage.hasMessage(msg.messageId);
+                final alreadyHas =
+                    await _localStorage.hasMessage(msg.messageId);
                 if (!alreadyHas) {
                   await _localStorage.saveMessage(msg, chatId);
                 }
@@ -1289,7 +1300,7 @@ class ChatService {
       }
 
       final String rootCollection = isGroup ? 'groups' : 'chats';
-      Query> query = _firestore
+      Query<Map<String, dynamic>> query = _firestore
           .collection(rootCollection)
           .doc(chatOrGroupId)
           .collection('messages')
@@ -1348,8 +1359,7 @@ class ChatService {
         .doc(messageId);
   }
 
-  Future<void> editMessage(
-      String chatId, String messageId, String newText,
+  Future<void> editMessage(String chatId, String messageId, String newText,
       {bool? isGroup}) async {
     if (isOfficialChatIdOrReceiver(chatId)) return;
     try {
@@ -1370,8 +1380,7 @@ class ChatService {
     }
   }
 
-  Future<void> deleteMessageForEveryone(
-      String chatId, String messageId,
+  Future<void> deleteMessageForEveryone(String chatId, String messageId,
       {bool? isGroup}) async {
     if (isOfficialChatIdOrReceiver(chatId)) return;
     try {
@@ -1440,8 +1449,7 @@ class ChatService {
     }
   }
 
-  Future<void> togglePinChat(
-      String chatId, String userId, bool pin) async {
+  Future<void> togglePinChat(String chatId, String userId, bool pin) async {
     try {
       await _firestore.collection('chats').doc(chatId).update({
         'pinnedBy': pin
@@ -1453,8 +1461,7 @@ class ChatService {
     }
   }
 
-  Future<void> toggleMuteChat(
-      String chatId, String userId, bool mute) async {
+  Future<void> toggleMuteChat(String chatId, String userId, bool mute) async {
     try {
       await _firestore.collection('chats').doc(chatId).update({
         'mutedBy': mute
