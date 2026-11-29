@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:developer';
-import 'dart:io';
+import 'io';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
@@ -877,9 +877,8 @@ class ChatService {
 
       final localMsg = MessageModel(
         messageId: messageRef.id,
-        groupId: groupId,
         senderId: senderId,
-        receiverId: '',
+        receiverId: groupId,
         senderName: senderName,
         senderRole: senderRole,
         content: message,
