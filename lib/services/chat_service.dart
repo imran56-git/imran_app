@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'dart:developer';
-import 'io';
+import 'dart:io';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_storage/firebase_storage.dart';
@@ -61,7 +61,7 @@ class ChatService {
         cleanReceiver == legacyOfficialSenderId;
   }
 
-  Future<Map<String, dynamic>?> _safeDocData(
+  Future?> _safeDocData(
       String collection, String docId) async {
     if (docId.trim().isEmpty) return null;
     try {
@@ -72,7 +72,7 @@ class ChatService {
   }
 
   bool _resolveIsVerified(
-    List<Map<String, dynamic>?> sources, {
+    List?> sources, {
     bool fallback = false,
   }) {
     bool hasAnySource = false;
@@ -89,7 +89,7 @@ class ChatService {
   }
 
   String _pickNonEmpty(
-    List<Map<String, dynamic>?> sources,
+    List?> sources,
     List<String> keys, {
     bool excludeGeneric = false,
   }) {
@@ -105,7 +105,7 @@ class ChatService {
     return '';
   }
 
-  Future<Map<String, dynamic>?> getUserProfile(
+  Future?> getUserProfile(
       String userId, bool isTeacher) async {
     if (userId.trim().isEmpty) return null;
     try {
@@ -281,7 +281,7 @@ class ChatService {
     });
   }
 
-  Stream<Map<String, dynamic>> getUserStatusStream(
+  Stream> getUserStatusStream(
       String userId, bool isTeacher) {
     if (userId.trim().isEmpty) {
       return Stream.value(
@@ -376,7 +376,7 @@ class ChatService {
         _safeDocData('users', cleanStudentId),
       ]);
 
-      final doc = results[0] as DocumentSnapshot<Map<String, dynamic>>;
+      final doc = results[0] as DocumentSnapshot>;
       final teacherData = results[1] as Map<String, dynamic>?;
       final teacherUserData = results[2] as Map<String, dynamic>?;
       final studentData = results[3] as Map<String, dynamic>?;
@@ -833,7 +833,7 @@ class ChatService {
         'groupId': groupId,
         'senderId': senderId,
         'senderName': senderName ?? '',
-        'senderRole': senderRole ?? '',
+        'senderRole': senderRole ?? 'student',
         'content': message,
         'timestamp': isScheduled && scheduledAt != null
             ? Timestamp.fromDate(scheduledAt)
@@ -879,8 +879,8 @@ class ChatService {
         messageId: messageRef.id,
         senderId: senderId,
         receiverId: groupId,
-        senderName: senderName,
-        senderRole: senderRole,
+        senderName: senderName ?? '',
+        senderRole: senderRole ?? 'student',
         content: message,
         type: type,
         timestamp: DateTime.now(),
@@ -1200,7 +1200,7 @@ class ChatService {
     }
 
     late final StreamController<List<MessageModel>> controller;
-    StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? firestoreSub;
+    StreamSubscription<QuerySnapshot>>? firestoreSub;
     StreamSubscription<List<MessageModel>>? localSub;
 
     controller = StreamController<List<MessageModel>>(
@@ -1289,7 +1289,7 @@ class ChatService {
       }
 
       final String rootCollection = isGroup ? 'groups' : 'chats';
-      Query<Map<String, dynamic>> query = _firestore
+      Query> query = _firestore
           .collection(rootCollection)
           .doc(chatOrGroupId)
           .collection('messages')
