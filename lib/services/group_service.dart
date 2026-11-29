@@ -44,14 +44,24 @@ class GroupService {
           }
         }
       }
-      for (final key in const ['imageUrl', 'audioUrl', 'videoUrl', 'fileUrl', 'url']) {
+      for (final key in const [
+        'imageUrl',
+        'audioUrl',
+        'videoUrl',
+        'fileUrl',
+        'url'
+      ]) {
         final val = meta[key]?.toString();
-        if (val != null && val.startsWith('http') && !urls.contains(val)) urls.add(val);
+        if (val != null && val.startsWith('http') && !urls.contains(val)) {
+          urls.add(val);
+        }
       }
     }
 
     final content = (data['content'] ?? '').toString();
-    if (content.startsWith('http') && data['type'] != 'text' && !urls.contains(content)) {
+    if (content.startsWith('http') &&
+        data['type'] != 'text' &&
+        !urls.contains(content)) {
       urls.add(content);
     }
 
@@ -68,7 +78,7 @@ class GroupService {
     }
   }
 
-  Future> _fetchVerifiedTeacherMetadata(
+  Future<Map<String, dynamic>> _fetchVerifiedTeacherMetadata(
       String teacherId, String fallbackName) async {
     bool isVerified = false;
     bool hasGoldenBadge = false;
@@ -208,7 +218,8 @@ class GroupService {
       'starredBy': <String>[],
       'reactions': <String, dynamic>{},
       'pendingFor': initialPendingFor,
-      'expiresAt': Timestamp.fromDate(DateTime.now().add(const Duration(days: 7))),
+      'expiresAt':
+          Timestamp.fromDate(DateTime.now().add(const Duration(days: 7))),
     };
 
     batch.set(welcomeMsgRef, welcomeData);
@@ -226,14 +237,15 @@ class GroupService {
       starredBy: const <String>[],
       reactions: const <String, String>{},
       senderRole: 'teacher',
-      senderName: teacherMeta['teacherName'],
-      senderProfilePic: teacherMeta['teacherProfilePic'],
-      isSenderVerified: teacherMeta['isTeacherVerified'],
-      hasSenderGoldenBadge: teacherMeta['hasGoldenBadge'],
+      senderName: teacherMeta['teacherName'] as String,
+      senderProfilePic: teacherMeta['teacherProfilePic'] as String,
+      isSenderVerified: teacherMeta['isTeacherVerified'] as bool,
+      hasSenderGoldenBadge: teacherMeta['hasGoldenBadge'] as bool,
       messageCategory: 'announcement',
       isPinned: true,
     );
-    await _localStorage.saveOutgoingMessageWithPermanentFiles(localWelcomeMsg, docRef.id);
+    await _localStorage.saveOutgoingMessageWithPermanentFiles(
+        localWelcomeMsg, docRef.id);
 
     for (final studentId in invitedStudentIds) {
       if (studentId.trim().isEmpty || studentId == createdBy) continue;
@@ -430,7 +442,11 @@ class GroupService {
     required String messageId,
     required String userId,
   }) async {
-    if (groupId.trim().isEmpty || messageId.trim().isEmpty || userId.trim().isEmpty) return;
+    if (groupId.trim().isEmpty ||
+        messageId.trim().isEmpty ||
+        userId.trim().isEmpty) {
+      return;
+    }
 
     final msgRef = _firestore
         .collection('groups')
@@ -447,8 +463,10 @@ class GroupService {
         if (!snap.exists || snap.data() == null) return;
 
         final data = snap.data()!;
-        final List<dynamic> rawPending = (data['pendingFor'] as List<dynamic>?) ?? <dynamic>[];
-        final List<String> pending = rawPending.map((e) => e.toString()).toList();
+        final List<dynamic> rawPending =
+            (data['pendingFor'] as List<dynamic>?) ?? <dynamic>[];
+        final List<String> pending =
+            rawPending.map((e) => e.toString()).toList();
 
         if (!pending.contains(userId)) return;
 
@@ -1048,7 +1066,7 @@ class GroupService {
     });
   }
 
-  Future> getGroupMembersWithPrivacy({
+  Future<Map<String, dynamic>> getGroupMembersWithPrivacy({
     required String groupId,
     required String viewerId,
   }) async {
@@ -1080,7 +1098,7 @@ class GroupService {
       };
     }
 
-    final List> studentsList = [];
+    final List<Map<String, dynamic>> studentsList = [];
     final List<String> studentIds =
         group.members.where((id) => id != group.createdBy).toList();
 
@@ -1248,7 +1266,7 @@ class GroupService {
     });
   }
 
-  Stream<List>> getPendingGroupNoticesStream(
+  Stream<List<Map<String, dynamic>>> getPendingGroupNoticesStream(
       String userId) {
     if (userId.trim().isEmpty) return const Stream.empty();
     return _firestore
