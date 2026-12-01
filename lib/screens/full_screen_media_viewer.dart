@@ -31,8 +31,11 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
   @override
   void initState() {
     super.initState();
-    _currentIndex = widget.initialIndex;
-    _pageController = PageController(initialPage: widget.initialIndex);
+    final int safeIndex = widget.imageUrls.isEmpty
+        ? 0
+        : widget.initialIndex.clamp(0, widget.imageUrls.length - 1);
+    _currentIndex = safeIndex;
+    _pageController = PageController(initialPage: safeIndex);
   }
 
   @override
@@ -47,15 +50,49 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
     });
   }
 
-  String get _currentUrl => widget.imageUrls[_currentIndex];
+  String get _currentSource =>
+      widget.imageUrls.isEmpty ? '' : widget.imageUrls[_currentIndex];
 
-  Future<File?> _downloadTempFile() async {
+  bool _isRemoteUrl(String value) {
+    final lower = value.trim().toLowerCase();
+    return lower.startsWith('http://') || lower.startsWith('https://');
+  }
+
+  String _cleanLocalPath(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith('file://')) {
+      return Uri.parse(trimmed).toFilePath();
+    }
+    return trimmed;
+  }
+
+  File? _resolveLocalFile(String source) {
+    final trimmed = source.trim();
+    if (trimmed.isEmpty || _isRemoteUrl(trimmed)) return null;
     try {
-      final response = await http.get(Uri.parse(_currentUrl));
+      final file = File(_cleanLocalPath(trimmed));
+      if (file.existsSync()) {
+        return file;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  Future<File?> _resolveOrDownloadTempFile() async {
+    final localFile = _resolveLocalFile(_currentSource);
+    if (localFile != null) {
+      return localFile;
+    }
+
+    if (!_isRemoteUrl(_currentSource)) return null;
+
+    try {
+      final response = await http.get(Uri.parse(_currentSource));
       if (response.statusCode != 200) return null;
 
       final tempDir = await getTemporaryDirectory();
-      final fileExtension = _currentUrl.contains('.png') ? 'png' : 'jpg';
+      final fileExtension =
+          _currentSource.toLowerCase().contains('.png') ? 'png' : 'jpg';
       final file = File(
         '${tempDir.path}/media_${DateTime.now().millisecondsSinceEpoch}.$fileExtension',
       );
@@ -67,7 +104,7 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
   }
 
   Future<void> _saveToGallery() async {
-    if (_isDownloading) return;
+    if (_isDownloading || _currentSource.isEmpty) return;
     setState(() => _isDownloading = true);
 
     try {
@@ -85,9 +122,9 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
         }
       }
 
-      final file = await _downloadTempFile();
+      final file = await _resolveOrDownloadTempFile();
       if (file == null) {
-        throw Exception('Failed to download image file');
+        throw Exception('Failed to resolve image file');
       }
 
       await Gal.putImage(file.path);
@@ -117,15 +154,16 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
   }
 
   Future<void> _shareMedia() async {
+    if (_currentSource.isEmpty) return;
     try {
-      final file = await _downloadTempFile();
+      final file = await _resolveOrDownloadTempFile();
       if (file != null) {
         await Share.shareXFiles(
           [XFile(file.path)],
           text: widget.caption,
         );
       } else {
-        await Share.share(_currentUrl);
+        await Share.share(_currentSource);
       }
     } catch (_) {
       if (mounted) {
@@ -140,15 +178,21 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
   }
 
   void _copyLink() {
-    Clipboard.setData(ClipboardData(text: _currentUrl));
+    if (_currentSource.isEmpty) return;
+    Clipboard.setData(ClipboardData(text: _currentSource));
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text('Image link copied to clipboard'),
+      SnackBar(
+        content: Text(
+          _isRemoteUrl(_currentSource)
+              ? 'Image link copied to clipboard'
+              : 'Image path copied to clipboard',
+        ),
       ),
     );
   }
 
   void _showInfoDialog() {
+    final bool isRemote = _isRemoteUrl(_currentSource);
     showDialog(
       context: context,
       builder: (context) {
@@ -170,9 +214,9 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
                 ),
               ),
               const SizedBox(height: 12),
-              const Text(
-                'URL:',
-                style: TextStyle(
+              Text(
+                isRemote ? 'URL:' : 'Local File:',
+                style: const TextStyle(
                   color: Colors.white,
                   fontWeight: FontWeight.bold,
                   fontSize: 13,
@@ -180,7 +224,7 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
               ),
               const SizedBox(height: 4),
               SelectableText(
-                _currentUrl,
+                _currentSource,
                 style: const TextStyle(
                   color: Color(0xFF00A884),
                   fontSize: 12,
@@ -202,6 +246,64 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
     );
   }
 
+  Widget _buildMediaPage(String source) {
+    final File? localFile = _resolveLocalFile(source);
+    if (localFile != null) {
+      return Image.file(
+        localFile,
+        fit: BoxFit.contain,
+        errorBuilder: (context, error, stackTrace) {
+          return const Center(
+            child: Icon(
+              Icons.broken_image_rounded,
+              color: Colors.white38,
+              size: 64,
+            ),
+          );
+        },
+      );
+    }
+
+    if (_isRemoteUrl(source)) {
+      return Image.network(
+        source,
+        fit: BoxFit.contain,
+        loadingBuilder: (context, child, progress) {
+          if (progress == null) return child;
+          return Center(
+            child: CircularProgressIndicator(
+              strokeWidth: 2.5,
+              value: progress.expectedTotalBytes != null
+                  ? progress.cumulativeBytesLoaded /
+                      progress.expectedTotalBytes!
+                  : null,
+              valueColor: const AlwaysStoppedAnimation<Color>(
+                Color(0xFF00A884),
+              ),
+            ),
+          );
+        },
+        errorBuilder: (context, error, stackTrace) {
+          return const Center(
+            child: Icon(
+              Icons.broken_image_rounded,
+              color: Colors.white38,
+              size: 64,
+            ),
+          );
+        },
+      );
+    }
+
+    return const Center(
+      child: Icon(
+        Icons.broken_image_rounded,
+        color: Colors.white38,
+        size: 64,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final hasMultiple = widget.imageUrls.length > 1;
@@ -212,51 +314,32 @@ class _FullScreenMediaViewerState extends State<FullScreenMediaViewer> {
         children: [
           GestureDetector(
             onTap: _toggleOverlays,
-            child: PageView.builder(
-              controller: _pageController,
-              itemCount: widget.imageUrls.length,
-              onPageChanged: (index) {
-                setState(() {
-                  _currentIndex = index;
-                });
-              },
-              itemBuilder: (context, index) {
-                return InteractiveViewer(
-                  minScale: 1.0,
-                  maxScale: 4.0,
-                  child: Center(
-                    child: Image.network(
-                      widget.imageUrls[index],
-                      fit: BoxFit.contain,
-                      loadingBuilder: (context, child, progress) {
-                        if (progress == null) return child;
-                        return Center(
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2.5,
-                            value: progress.expectedTotalBytes != null
-                                ? progress.cumulativeBytesLoaded /
-                                    progress.expectedTotalBytes!
-                                : null,
-                            valueColor: const AlwaysStoppedAnimation<Color>(
-                              Color(0xFF00A884),
-                            ),
-                          ),
-                        );
-                      },
-                      errorBuilder: (context, error, stackTrace) {
-                        return const Center(
-                          child: Icon(
-                            Icons.broken_image_rounded,
-                            color: Colors.white38,
-                            size: 64,
-                          ),
-                        );
-                      },
+            child: widget.imageUrls.isEmpty
+                ? const Center(
+                    child: Icon(
+                      Icons.broken_image_rounded,
+                      color: Colors.white38,
+                      size: 64,
                     ),
+                  )
+                : PageView.builder(
+                    controller: _pageController,
+                    itemCount: widget.imageUrls.length,
+                    onPageChanged: (index) {
+                      setState(() {
+                        _currentIndex = index;
+                      });
+                    },
+                    itemBuilder: (context, index) {
+                      return InteractiveViewer(
+                        minScale: 1.0,
+                        maxScale: 4.0,
+                        child: Center(
+                          child: _buildMediaPage(widget.imageUrls[index]),
+                        ),
+                      );
+                    },
                   ),
-                );
-              },
-            ),
           ),
           AnimatedPositioned(
             duration: const Duration(milliseconds: 220),
