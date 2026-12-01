@@ -74,7 +74,10 @@ class AiCoordinatorService {
     return str.contains('429') ||
         str.contains('quota') ||
         str.contains('resourceexhausted') ||
+        str.contains('resource_exhausted') ||
         str.contains('daily limit') ||
+        str.contains('rate limit') ||
+        str.contains('rate_limit') ||
         str.contains('exceeded your current quota');
   }
 
@@ -110,12 +113,13 @@ class AiCoordinatorService {
       }
     } catch (geminiError) {
       primaryErr = geminiError;
-      debugPrint("Primary Gemini stream failed: $geminiError");
+      debugPrint('Primary Gemini stream failed: $geminiError');
       if (geminiEmittedAny) return;
     }
 
     onFallbackStatus?.call(true);
     bool fallbackEmittedAny = false;
+    Object? fallbackErr;
 
     try {
       final fallbackStream = _fallbackService.generateContentStream(
@@ -130,45 +134,62 @@ class AiCoordinatorService {
         }
       }
       if (fallbackEmittedAny) {
-        onFallbackStatus?.call(false);
         return;
       }
-    } catch (fallbackError) {
-      debugPrint("FallbackAiService stream failed: $fallbackError");
+    } catch (error) {
+      fallbackErr = error;
+      debugPrint('FallbackAiService stream failed: $error');
       if (fallbackEmittedAny) {
-        onFallbackStatus?.call(false);
         return;
       }
-
-      // Layer 3: Direct non-streaming HTTP rescue via Gemini/Groq multi-model chain
-      try {
-        final String rescueText = await _geminiService.generateContent(
-          prompt,
-          systemPrompt: systemPrompt,
-        );
-        if (rescueText.trim().isNotEmpty) {
-          onFallbackStatus?.call(false);
-          yield rescueText.trim();
-          return;
-        }
-      } catch (rescueErr) {
-        debugPrint("Layer 3 rescue also failed: $rescueErr");
-      }
-
-      onFallbackStatus?.call(false);
-      if (_isQuotaError(fallbackError) ||
-          (primaryErr != null && _isQuotaError(primaryErr))) {
-        await _cooldownManager.setShortCooldown(seconds: 12);
-        yield _getQuotaExceededMessage(
-          lang,
-          _cooldownManager.formattedRemainingTime,
-        );
-      } else {
-        yield _getGeneralErrorMessage(lang);
-      }
-      return;
     } finally {
       onFallbackStatus?.call(false);
+    }
+
+    Object? rescueGeminiErr;
+    try {
+      final String rescueText = await _geminiService.generateContent(
+        prompt,
+        systemPrompt: systemPrompt,
+      );
+      if (rescueText.trim().isNotEmpty) {
+        yield rescueText.trim();
+        return;
+      }
+    } catch (error) {
+      rescueGeminiErr = error;
+      debugPrint('Layer 3 Gemini rescue failed: $error');
+    }
+
+    Object? rescueFallbackErr;
+    try {
+      final String rescueFallbackText = await _fallbackService.generateContent(
+        prompt,
+        systemPrompt: systemPrompt,
+      );
+      if (rescueFallbackText.trim().isNotEmpty) {
+        yield rescueFallbackText.trim();
+        return;
+      }
+    } catch (error) {
+      rescueFallbackErr = error;
+      debugPrint('Layer 3 Fallback rescue failed: $error');
+    }
+
+    final hasQuotaError =
+        (primaryErr != null && _isQuotaError(primaryErr)) ||
+        (fallbackErr != null && _isQuotaError(fallbackErr)) ||
+        (rescueGeminiErr != null && _isQuotaError(rescueGeminiErr)) ||
+        (rescueFallbackErr != null && _isQuotaError(rescueFallbackErr));
+
+    if (hasQuotaError) {
+      await _cooldownManager.setShortCooldown(seconds: 12);
+      yield _getQuotaExceededMessage(
+        lang,
+        _cooldownManager.formattedRemainingTime,
+      );
+    } else {
+      yield _getGeneralErrorMessage(lang);
     }
   }
 
@@ -180,6 +201,7 @@ class AiCoordinatorService {
       return _getBusyMessage(lang, waitTime);
     }
 
+    Object? primaryErr;
     try {
       final res = await _geminiService.generateContent(
         prompt,
@@ -187,23 +209,32 @@ class AiCoordinatorService {
       );
       if (res.trim().isNotEmpty) return res.trim();
     } catch (e) {
-      debugPrint("Primary sendMessage failed: $e");
+      primaryErr = e;
+      debugPrint('Primary sendMessage failed: $e');
     }
 
+    Object? fallbackErr;
     try {
       final fallbackRes = await _fallbackService.generateContent(
         prompt,
         systemPrompt: systemPrompt,
       );
       if (fallbackRes.trim().isNotEmpty) return fallbackRes.trim();
-    } catch (fallbackError) {
-      if (_isQuotaError(fallbackError)) {
-        await _cooldownManager.setShortCooldown(seconds: 12);
-        return _getQuotaExceededMessage(
-          lang,
-          _cooldownManager.formattedRemainingTime,
-        );
-      }
+    } catch (e) {
+      fallbackErr = e;
+      debugPrint('Fallback sendMessage failed: $e');
+    }
+
+    final hasQuotaError =
+        (primaryErr != null && _isQuotaError(primaryErr)) ||
+        (fallbackErr != null && _isQuotaError(fallbackErr));
+
+    if (hasQuotaError) {
+      await _cooldownManager.setShortCooldown(seconds: 12);
+      return _getQuotaExceededMessage(
+        lang,
+        _cooldownManager.formattedRemainingTime,
+      );
     }
 
     return _getGeneralErrorMessage(lang);
