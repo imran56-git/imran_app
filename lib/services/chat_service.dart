@@ -61,7 +61,7 @@ class ChatService {
         cleanReceiver == legacyOfficialSenderId;
   }
 
-  Future?> _safeDocData(
+  Future<Map<String, dynamic>?> _safeDocData(
       String collection, String docId) async {
     if (docId.trim().isEmpty) return null;
     try {
@@ -72,7 +72,7 @@ class ChatService {
   }
 
   bool _resolveIsVerified(
-    List?> sources, {
+    List<Map<String, dynamic>?> sources, {
     bool fallback = false,
   }) {
     bool hasAnySource = false;
@@ -89,7 +89,7 @@ class ChatService {
   }
 
   String _pickNonEmpty(
-    List?> sources,
+    List<Map<String, dynamic>?> sources,
     List<String> keys, {
     bool excludeGeneric = false,
   }) {
@@ -105,7 +105,7 @@ class ChatService {
     return '';
   }
 
-  Future?> getUserProfile(
+  Future<Map<String, dynamic>?> getUserProfile(
       String userId, bool isTeacher) async {
     if (userId.trim().isEmpty) return null;
     try {
@@ -281,7 +281,7 @@ class ChatService {
     });
   }
 
-  Stream> getUserStatusStream(
+  Stream<Map<String, dynamic>> getUserStatusStream(
       String userId, bool isTeacher) {
     if (userId.trim().isEmpty) {
       return Stream.value(
@@ -376,7 +376,7 @@ class ChatService {
         _safeDocData('users', cleanStudentId),
       ]);
 
-      final doc = results[0] as DocumentSnapshot>;
+      final doc = results[0] as DocumentSnapshot<Map<String, dynamic>>;
       final teacherData = results[1] as Map<String, dynamic>?;
       final teacherUserData = results[2] as Map<String, dynamic>?;
       final studentData = results[3] as Map<String, dynamic>?;
@@ -1200,7 +1200,7 @@ class ChatService {
     }
 
     late final StreamController<List<MessageModel>> controller;
-    StreamSubscription<QuerySnapshot>>? firestoreSub;
+    StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? firestoreSub;
     StreamSubscription<List<MessageModel>>? localSub;
 
     controller = StreamController<List<MessageModel>>(
@@ -1289,7 +1289,7 @@ class ChatService {
       }
 
       final String rootCollection = isGroup ? 'groups' : 'chats';
-      Query> query = _firestore
+      Query<Map<String, dynamic>> query = _firestore
           .collection(rootCollection)
           .doc(chatOrGroupId)
           .collection('messages')
