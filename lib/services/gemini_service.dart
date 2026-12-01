@@ -520,7 +520,7 @@ Respond ONLY with a valid JSON object in English using this exact schema:
       return reply;
     } catch (e, st) {
       _logGeminiError('generateContent', e, st);
-      rethrow;
+      return 'Original Error: $e';
     }
   }
 
@@ -579,7 +579,7 @@ Respond ONLY with a valid JSON object in English using this exact schema:
       _recordTurn(prompt, completeText);
     } catch (e, st) {
       _logGeminiError('generateContentStream', e, st);
-      rethrow;
+      yield 'Original Error: $e';
     } finally {
       _isBusy = false;
     }
@@ -591,8 +591,7 @@ Respond ONLY with a valid JSON object in English using this exact schema:
       return res.trim().isNotEmpty ? res : null;
     } catch (e, st) {
       _logGeminiError('sendChatMessage', e, st);
-      if (_isConfigOrPermissionError(e)) rethrow;
-      return 'I am sorry, but I am unable to connect to the educational database right now. Please verify your internet connection and try again.';
+      return 'Original Error: $e';
     }
   }
 
