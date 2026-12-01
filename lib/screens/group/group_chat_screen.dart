@@ -1,5 +1,5 @@
+```dart
 import 'dart:async';
-import 'dart:developer';
 import 'dart:io';
 import 'dart:ui';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -12,15 +12,12 @@ import 'package:intl/intl.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../models/group_model.dart';
 import '../../models/message_model.dart';
-import '../../screens/media_preview_editor_screen.dart';
 import '../../services/chat_service.dart';
 import '../../services/group_service.dart';
 import '../../services/local_chat_storage_service.dart';
-import '../../services/media_service.dart';
 import '../../widgets/academic_composer_sheet.dart';
 import '../../widgets/chat_gesture_tutorial_dialog.dart';
 import '../../widgets/chat_input_bar.dart';
-import '../../widgets/media_shortcut_tray.dart';
 import '../../widgets/message_bubble.dart';
 import 'ai_study_assistant_sheet.dart';
 import 'group_info_screen.dart';
@@ -48,11 +45,9 @@ class _GroupChatScreenState extends State<GroupChatScreen>
     with SingleTickerProviderStateMixin {
   final ChatService _chatService = ChatService();
   final GroupService _groupService = GroupService();
-  final MediaService _mediaService = MediaService();
   final LocalChatStorageService _localStorage = LocalChatStorageService();
   final ScrollController _scrollController = ScrollController();
   final TextEditingController _searchController = TextEditingController();
-  final TextEditingController _captionInputController = TextEditingController();
   final ImagePicker _imagePicker = ImagePicker();
 
   late Stream<List<MessageModel>> _messagesStream;
@@ -60,14 +55,13 @@ class _GroupChatScreenState extends State<GroupChatScreen>
 
   final ValueNotifier<bool> _showScrollToBottomBtnNotifier =
       ValueNotifier<bool>(false);
+  final ValueNotifier<List<File>> _externalMediaNotifier =
+      ValueNotifier<List<File>>(const <File>[]);
 
   StreamSubscription<GroupModel?>? _groupSubscription;
   GroupModel? _currentGroup;
   List<MessageModel> _latestMessages = <MessageModel>[];
   final List<MessageModel> _pendingMessages = <MessageModel>[];
-
-  final List<TrayMediaItem> _stagedTrayItems = <TrayMediaItem>[];
-  final Set<String> _selectedTrayIds = <String>{};
 
   late String _activeUserName;
 
@@ -95,7 +89,6 @@ class _GroupChatScreenState extends State<GroupChatScreen>
   late Animation<double> _bounceAnimation;
 
   final String _backgroundImage = 'assets/images/chat_bg.png';
-  static const Color _whatsappGreen = Color(0xFF00A884);
 
   final List<Map<String, dynamic>> _categories = [
     {'key': 'all', 'label': 'All', 'icon': Icons.all_inbox_rounded},
@@ -396,8 +389,8 @@ class _GroupChatScreenState extends State<GroupChatScreen>
     _scrollController.removeListener(_onScrollChanged);
     _scrollController.dispose();
     _showScrollToBottomBtnNotifier.dispose();
+    _externalMediaNotifier.dispose();
     _searchController.dispose();
-    _captionInputController.dispose();
     _chatService.markGroupMessagesAsSeen(widget.groupId, widget.currentUserId);
     super.dispose();
   }
@@ -443,93 +436,17 @@ class _GroupChatScreenState extends State<GroupChatScreen>
     return true;
   }
 
-  Future<void> _pickMultiPhotosForTray() async {
+  Future<void> _pickMultiPhotosForComposer() async {
     if (!_canCurrentUserReply) return;
     try {
-      final List<XFile> picked = await _imagePicker.pickMultiImage();
+      final List<XFile> picked =
+          await _imagePicker.pickMultiImage(imageQuality: 80);
       if (picked.isEmpty) return;
-
-      final List<TrayMediaItem> newItems = <TrayMediaItem>[];
-      for (final xFile in picked) {
-        final file = File(xFile.path);
-        final fileName = xFile.name.isNotEmpty
-            ? xFile.name
-            : file.path.split(Platform.pathSeparator).last;
-        newItems.add(
-          TrayMediaItem(
-            id: '${DateTime.now().microsecondsSinceEpoch}_${file.path.hashCode}',
-            file: file,
-            isImage: true,
-            fileName: fileName,
-          ),
-        );
-      }
-
-      setState(() {
-        _stagedTrayItems.addAll(newItems);
-      });
+      _externalMediaNotifier.value =
+          picked.map((xFile) => File(xFile.path)).toList();
     } catch (e) {
-      log("Error picking group images: $e");
+      _showSnackBar("Failed to pick images: $e");
     }
-  }
-
-  Future<void> _handleTrayItemTap(TrayMediaItem item, int index) async {
-    final result = await Navigator.push<MediaEditorResult>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => MediaPreviewEditorScreen(
-          file: item.file,
-          initialCaption: item.caption ?? _captionInputController.text,
-          isAlbum: _stagedTrayItems.length > 1,
-          albumCount: _stagedTrayItems.length,
-        ),
-      ),
-    );
-
-    if (result != null && mounted) {
-      setState(() {
-        item.file = result.file;
-        if (result.caption.isNotEmpty) {
-          item.caption = result.caption;
-          _captionInputController.text = result.caption;
-        }
-      });
-
-      if (result.sendImmediately) {
-        _executeSendTrayMedia(specificItems: [item]);
-      }
-    }
-  }
-
-  void _handleTrayItemRemove(TrayMediaItem item, int index) {
-    setState(() {
-      _stagedTrayItems.removeAt(index);
-      _selectedTrayIds.remove(item.id);
-    });
-  }
-
-  void _handleTrayItemToggleSelect(String id) {
-    setState(() {
-      if (_selectedTrayIds.contains(id)) {
-        _selectedTrayIds.remove(id);
-      } else {
-        _selectedTrayIds.add(id);
-      }
-    });
-  }
-
-  void _handleTrayClearSelection() {
-    setState(() {
-      _selectedTrayIds.clear();
-    });
-  }
-
-  void _handleTrayClearAll() {
-    setState(() {
-      _stagedTrayItems.clear();
-      _selectedTrayIds.clear();
-      _captionInputController.clear();
-    });
   }
 
   Future<File> _compressSingleImageFile(File file) async {
@@ -551,208 +468,125 @@ class _GroupChatScreenState extends State<GroupChatScreen>
     return file;
   }
 
-  void _executeSendTrayMedia({List<TrayMediaItem>? specificItems}) async {
-    if (_stagedTrayItems.isEmpty && (specificItems == null || specificItems.isEmpty)) {
-      return;
-    }
+  Future<String> _uploadGroupFile(
+    File file,
+    String folder,
+    String contentType,
+  ) async {
+    final fileName =
+        '${DateTime.now().microsecondsSinceEpoch}_${file.path.split(Platform.pathSeparator).last}';
+    final ref = FirebaseStorage.instance
+        .ref()
+        .child('groups/${widget.groupId}/$folder/$fileName');
+    final task = await ref.putFile(
+      file,
+      SettableMetadata(contentType: contentType),
+    );
+    return await task.ref.getDownloadURL();
+  }
 
-    final List<TrayMediaItem> itemsToSend;
-    if (specificItems != null && specificItems.isNotEmpty) {
-      itemsToSend = List<TrayMediaItem>.from(specificItems);
-      setState(() {
-        _stagedTrayItems.removeWhere((item) => specificItems.any((s) => s.id == item.id));
-        for (final s in specificItems) {
-          _selectedTrayIds.remove(s.id);
-        }
-      });
-    } else if (_selectedTrayIds.isNotEmpty) {
-      itemsToSend = _stagedTrayItems.where((item) => _selectedTrayIds.contains(item.id)).toList();
-      setState(() {
-        _stagedTrayItems.removeWhere((item) => _selectedTrayIds.contains(item.id));
-        _selectedTrayIds.clear();
-      });
-    } else {
-      itemsToSend = List<TrayMediaItem>.from(_stagedTrayItems);
-      setState(() {
-        _stagedTrayItems.clear();
-        _selectedTrayIds.clear();
-      });
-    }
+  Future<void> _sendGroupImages(
+    List<File> files,
+    String? caption,
+    String category,
+  ) async {
+    final List<String> localPaths = files.map((f) => f.path).toList();
+    final uploadFutures = files.map((file) async {
+      final File compressed = await _compressSingleImageFile(file);
+      return _uploadGroupFile(compressed, 'images', 'image/jpeg');
+    });
 
-    if (itemsToSend.isEmpty) return;
+    final List<String> remoteUrls = await Future.wait(uploadFutures);
+    final String cleanCaption = caption?.trim() ?? '';
 
-    final String captionText = _captionInputController.text.trim();
-    _captionInputController.clear();
-
-    final List<String> permanentPaths = <String>[];
-    for (final item in itemsToSend) {
-      final permPath = await _localStorage.copyFileToPermanentStorage(item.file, subFolder: 'sent_group_media');
-      permanentPaths.add(permPath);
-      item.file = File(permPath);
-    }
-
-    final String localPendingId =
-        'optimistic_${DateTime.now().millisecondsSinceEpoch}_${widget.currentUserId}';
-
-    final MessageModel pendingMsg = MessageModel(
-      messageId: localPendingId,
+    await _chatService.sendGroupMessage(
+      groupId: widget.groupId,
       senderId: widget.currentUserId,
       senderName: _activeUserName,
       senderRole: _isViewerTeacher ? 'teacher' : 'student',
-      receiverId: 'group',
-      content: captionText,
-      type: permanentPaths.length > 1 ? 'album' : 'image',
+      message: remoteUrls.first,
+      type: remoteUrls.length > 1 ? 'album' : 'image',
+      caption: cleanCaption.isNotEmpty ? cleanCaption : null,
+      mediaUrls: remoteUrls,
+      messageCategory: category,
+      mediaMetaData: {
+        'imageUrls': remoteUrls,
+        'urls': remoteUrls,
+        'localFilePath': localPaths.first,
+        'localFilePaths': localPaths,
+        'count': remoteUrls.length,
+      },
+    );
+  }
+
+  Future<void> _sendGroupVideo(
+    File file,
+    String? caption,
+    String category,
+  ) async {
+    final String url = await _uploadGroupFile(file, 'videos', 'video/mp4');
+    final String cleanCaption = caption?.trim() ?? '';
+
+    await _chatService.sendGroupMessage(
+      groupId: widget.groupId,
+      senderId: widget.currentUserId,
+      senderName: _activeUserName,
+      senderRole: _isViewerTeacher ? 'teacher' : 'student',
+      message: url,
+      type: 'video',
+      caption: cleanCaption.isNotEmpty ? cleanCaption : null,
+      messageCategory: category,
+      mediaMetaData: {
+        'videoUrl': url,
+        'localFilePath': file.path,
+      },
+    );
+  }
+
+  Future<void> _sendGroupDocument(
+    File file,
+    String fileName,
+    String category,
+  ) async {
+    final String url = await _uploadGroupFile(
+      file,
+      'documents',
+      'application/octet-stream',
+    );
+
+    await _chatService.sendGroupMessage(
+      groupId: widget.groupId,
+      senderId: widget.currentUserId,
+      senderName: _activeUserName,
+      senderRole: _isViewerTeacher ? 'teacher' : 'student',
+      message: url,
+      type: 'document',
+      messageCategory: category,
+      mediaMetaData: {
+        'fileName': fileName,
+        'fileUrl': url,
+        'localFilePath': file.path,
+      },
+    );
+  }
+
+  Future<void> _sendGroupAudio(File file) async {
+    final String url = await _uploadGroupFile(file, 'audio', 'audio/mpeg');
+
+    await _chatService.sendGroupMessage(
+      groupId: widget.groupId,
+      senderId: widget.currentUserId,
+      senderName: _activeUserName,
+      senderRole: _isViewerTeacher ? 'teacher' : 'student',
+      message: url,
+      type: 'audio',
       messageCategory:
           _selectedCategory == 'all' ? 'general' : _selectedCategory,
       mediaMetaData: {
-        'imageUrls': permanentPaths,
-        'urls': permanentPaths,
-        'localFilePath': permanentPaths.isNotEmpty ? permanentPaths.first : null,
-        'localFilePaths': permanentPaths,
-        'count': permanentPaths.length,
-        'isOptimistic': true,
-        'isUploading': true,
+        'audioUrl': url,
+        'localFilePath': file.path,
       },
-      timestamp: DateTime.now(),
-      status: 'sending',
-      isDeletedForEveryone: false,
-      deletedForUsers: const <String>[],
-      starredBy: const <String>[],
-      reactions: const <String, String>{},
-      readBy: [widget.currentUserId],
-      replyToMessageId: _replyToMessageId,
-      replyText: _replyToText,
     );
-
-    setState(() {
-      _pendingMessages.insert(0, pendingMsg);
-      _replyToMessageId = null;
-      _replyToText = null;
-    });
-
-    _scrollToBottom();
-    _performAsyncMediaUpload(pendingMsg, itemsToSend, permanentPaths, captionText);
-  }
-
-  Future<void> _performAsyncMediaUpload(
-    MessageModel pendingMsg,
-    List<TrayMediaItem> items,
-    List<String> permanentLocalPaths,
-    String caption,
-  ) async {
-    try {
-      final uploadFutures = items.map((item) async {
-        final File compressed = await _compressSingleImageFile(item.file);
-        final String storagePath =
-            'groups/${widget.groupId}/images/${DateTime.now().microsecondsSinceEpoch}_${item.fileName}';
-        final storageRef = FirebaseStorage.instance.ref().child(storagePath);
-        final uploadTask = await storageRef.putFile(compressed);
-        return await uploadTask.ref.getDownloadURL();
-      });
-
-      final List<String> remoteUrls = await Future.wait(uploadFutures);
-
-      final groupDoc = await FirebaseFirestore.instance.collection('groups').doc(widget.groupId).get();
-      final List<String> members = (groupDoc.data()?['members'] as List<dynamic>?)?.map((e) => e.toString()).toList() ?? <String>[];
-      final List<String> pendingFor = members.where((uid) => uid != widget.currentUserId).toList();
-
-      final docRef = FirebaseFirestore.instance
-          .collection('groups')
-          .doc(widget.groupId)
-          .collection('messages')
-          .doc();
-
-      final Map<String, dynamic> firestorePayload = {
-        'messageId': docRef.id,
-        'senderId': widget.currentUserId,
-        'senderName': _activeUserName,
-        'senderRole': _isViewerTeacher ? 'teacher' : 'student',
-        'content': caption,
-        'type': remoteUrls.length > 1 ? 'album' : 'image',
-        'messageCategory':
-            _selectedCategory == 'all' ? 'general' : _selectedCategory,
-        'mediaMetaData': {
-          'imageUrls': remoteUrls,
-          'urls': remoteUrls,
-          'count': remoteUrls.length,
-        },
-        'timestamp': FieldValue.serverTimestamp(),
-        'isDeletedForEveryone': false,
-        'deletedForUsers': <String>[],
-        'readBy': [widget.currentUserId],
-        'replyToMessageId': pendingMsg.replyToMessageId,
-        'replyText': pendingMsg.replyText,
-        'pendingFor': pendingFor,
-        'expiresAt': Timestamp.fromDate(DateTime.now().add(const Duration(days: 7))),
-      };
-
-      final savedLocalMsg = MessageModel(
-        messageId: docRef.id,
-        senderId: widget.currentUserId,
-        senderName: _activeUserName,
-        senderRole: _isViewerTeacher ? 'teacher' : 'student',
-        receiverId: 'group',
-        content: caption,
-        type: remoteUrls.length > 1 ? 'album' : 'image',
-        messageCategory:
-            _selectedCategory == 'all' ? 'general' : _selectedCategory,
-        timestamp: DateTime.now(),
-        status: 'sent',
-        isDeletedForEveryone: false,
-        deletedForUsers: const <String>[],
-        starredBy: const <String>[],
-        reactions: const <String, String>{},
-        replyToMessageId: pendingMsg.replyToMessageId,
-        replyText: pendingMsg.replyText,
-        mediaMetaData: {
-          'imageUrls': permanentLocalPaths,
-          'urls': permanentLocalPaths,
-          'localFilePath': permanentLocalPaths.isNotEmpty ? permanentLocalPaths.first : null,
-          'localFilePaths': permanentLocalPaths,
-          'count': permanentLocalPaths.length,
-        },
-      );
-      await _localStorage.saveMessage(savedLocalMsg, widget.groupId);
-
-      await docRef.set(firestorePayload);
-
-      final String summaryText = caption.isNotEmpty
-          ? caption
-          : (remoteUrls.length > 1
-              ? '📷 ${remoteUrls.length} photos'
-              : '📷 Photo');
-
-      await FirebaseFirestore.instance
-          .collection('groups')
-          .doc(widget.groupId)
-          .set({
-        'lastMessage': summaryText,
-        'lastMessageSender': _activeUserName,
-        'lastMessageTime': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-
-      if (mounted) {
-        setState(() {
-          _pendingMessages.removeWhere((m) => m.messageId == pendingMsg.messageId);
-        });
-      }
-    } catch (e) {
-      log("Error uploading group media: $e");
-      if (mounted) {
-        setState(() {
-          final idx = _pendingMessages
-              .indexWhere((m) => m.messageId == pendingMsg.messageId);
-          if (idx != -1) {
-            final oldMeta = Map<String, dynamic>.from(
-                _pendingMessages[idx].mediaMetaData ?? {});
-            oldMeta['isUploading'] = false;
-            oldMeta['hasError'] = true;
-            _pendingMessages[idx] =
-                _pendingMessages[idx].copyWith(mediaMetaData: oldMeta);
-          }
-        });
-      }
-    }
   }
 
   bool _canEditSingleMessage(MessageModel msg) {
@@ -930,7 +764,7 @@ class _GroupChatScreenState extends State<GroupChatScreen>
           ],
         );
       },
-    );
+    ).then((_) => editCtrl.dispose());
   }
 
   Future<void> _executeCopyMessages([MessageModel? droppedMsg]) async {
@@ -1880,12 +1714,13 @@ class _GroupChatScreenState extends State<GroupChatScreen>
 
   Widget _buildOptimisticPendingTile(MessageModel message) {
     return TweenAnimationBuilder<double>(
-      duration: const Duration(milliseconds: 260),
+      key: ValueKey('pending_${message.messageId}'),
+      duration: const Duration(milliseconds: 220),
       curve: Curves.easeOutCubic,
       tween: Tween<double>(begin: 0.0, end: 1.0),
       builder: (context, value, child) {
         return Transform.translate(
-          offset: Offset(0, (1 - value) * 20),
+          offset: Offset(0, (1 - value) * 16),
           child: Opacity(
             opacity: value,
             child: child,
@@ -1911,109 +1746,7 @@ class _GroupChatScreenState extends State<GroupChatScreen>
     );
   }
 
-  Widget _buildMediaStagingTraySection() {
-    if (_stagedTrayItems.isEmpty) return const SizedBox.shrink();
-
-    return Container(
-      decoration: BoxDecoration(
-        color: Theme.of(context).cardColor,
-        border: Border(
-          top: BorderSide(
-            color: Theme.of(context).dividerColor.withValues(alpha: 0.15),
-          ),
-        ),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          MediaShortcutTray(
-            items: _stagedTrayItems,
-            selectedIds: _selectedTrayIds,
-            onItemTap: _handleTrayItemTap,
-            onItemRemove: _handleTrayItemRemove,
-            onItemToggleSelect: _handleTrayItemToggleSelect,
-            onClearSelection: _handleTrayClearSelection,
-            onClearAll: _handleTrayClearAll,
-          ),
-          Padding(
-            padding: EdgeInsets.only(
-              left: 12,
-              right: 12,
-              top: 6,
-              bottom: MediaQuery.of(context).padding.bottom + 8,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    decoration: BoxDecoration(
-                      color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(
-                        color: Theme.of(context).dividerColor.withValues(alpha: 0.2),
-                      ),
-                    ),
-                    child: TextField(
-                      controller: _captionInputController,
-                      maxLines: 4,
-                      minLines: 1,
-                      style: const TextStyle(fontSize: 14.5),
-                      decoration: InputDecoration(
-                        hintText: _selectedTrayIds.isNotEmpty
-                            ? 'Add a caption for ${_selectedTrayIds.length} selected...'
-                            : 'Add a caption...',
-                        hintStyle: TextStyle(
-                          color: Theme.of(context).hintColor,
-                          fontSize: 14.5,
-                        ),
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: const EdgeInsets.symmetric(vertical: 10),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                GestureDetector(
-                  onTap: () {
-                    HapticFeedback.lightImpact();
-                    _executeSendTrayMedia();
-                  },
-                  child: Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: _whatsappGreen,
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: _whatsappGreen.withValues(alpha: 0.35),
-                          blurRadius: 8,
-                          offset: const Offset(0, 2),
-                        ),
-                      ],
-                    ),
-                    child: const Icon(
-                      Icons.send_rounded,
-                      color: Colors.white,
-                      size: 20,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildBottomComposerOrRestrictionBar() {
-    if (_stagedTrayItems.isNotEmpty) {
-      return _buildMediaStagingTraySection();
-    }
-
     if (_currentGroup != null && _currentGroup!.isDismissed) {
       return Container(
         width: double.infinity,
@@ -2281,11 +2014,56 @@ class _GroupChatScreenState extends State<GroupChatScreen>
                         chatRoomId: widget.groupId,
                         senderId: widget.currentUserId,
                         receiverId: 'group',
+                        senderName: _activeUserName,
+                        senderRole: _isViewerTeacher ? 'teacher' : 'student',
                         replyToMessageId: _replyToMessageId,
                         replyToText: _replyToText,
                         initialMessageCategory: _selectedCategory == 'all'
                             ? 'general'
                             : _selectedCategory,
+                        externalMediaNotifier: _externalMediaNotifier,
+                        onOptimisticMessageAdded: (pendingMsg) {
+                          if (!mounted) return;
+                          setState(() {
+                            _pendingMessages.insert(0, pendingMsg);
+                            _replyToMessageId = null;
+                            _replyToText = null;
+                          });
+                          _scrollToBottom();
+                        },
+                        onOptimisticMessageResolved: (
+                          pendingId, {
+                          failed = false,
+                        }) {
+                          if (!mounted) return;
+                          setState(() {
+                            if (!failed) {
+                              _pendingMessages.removeWhere(
+                                (m) => m.messageId == pendingId,
+                              );
+                            } else {
+                              final idx = _pendingMessages.indexWhere(
+                                (m) => m.messageId == pendingId,
+                              );
+                              if (idx != -1) {
+                                final oldMeta = Map<String, dynamic>.from(
+                                  _pendingMessages[idx].mediaMetaData ?? {},
+                                );
+                                oldMeta['isUploading'] = false;
+                                oldMeta['hasError'] = true;
+                                _pendingMessages[idx] =
+                                    _pendingMessages[idx].copyWith(
+                                  status: 'failed',
+                                  mediaMetaData: oldMeta,
+                                );
+                              }
+                            }
+                          });
+                        },
+                        onCustomSendImages: _sendGroupImages,
+                        onCustomSendVideo: _sendGroupVideo,
+                        onCustomSendDocument: _sendGroupDocument,
+                        onCustomSendAudio: _sendGroupAudio,
                         onCancelReply: () {
                           setState(() {
                             _replyToMessageId = null;
@@ -2320,13 +2098,11 @@ class _GroupChatScreenState extends State<GroupChatScreen>
     final int studentCount = group?.studentCount ?? 0;
 
     return PopScope(
-      canPop: !_isSelectionMode && _stagedTrayItems.isEmpty,
+      canPop: !_isSelectionMode,
       onPopInvokedWithResult: (didPop, result) {
         if (!didPop) {
           if (_isSelectionMode) {
             _clearMessageSelection();
-          } else if (_stagedTrayItems.isNotEmpty) {
-            _handleTrayClearAll();
           }
         } else if (didPop) {
           _chatService.markGroupMessagesAsSeen(
@@ -2345,8 +2121,6 @@ class _GroupChatScreenState extends State<GroupChatScreen>
             onPressed: () {
               if (_isSelectionMode) {
                 _clearMessageSelection();
-              } else if (_stagedTrayItems.isNotEmpty) {
-                _handleTrayClearAll();
               } else {
                 _chatService.markGroupMessagesAsSeen(
                     widget.groupId, widget.currentUserId);
@@ -2445,7 +2219,7 @@ class _GroupChatScreenState extends State<GroupChatScreen>
                 icon: const Icon(Icons.add_photo_alternate_rounded,
                     color: Colors.white, size: 22),
                 tooltip: "Attach Photos",
-                onPressed: _pickMultiPhotosForTray,
+                onPressed: _pickMultiPhotosForComposer,
               ),
             IconButton(
               icon: const Icon(Icons.auto_awesome_rounded,
@@ -2801,7 +2575,7 @@ class _GroupChatScreenState extends State<GroupChatScreen>
                                                       final nearInput = details
                                                               .globalPosition
                                                               .dy >=
-                                                            replyTriggerLine;
+                                                          replyTriggerLine;
                                                       if (nearInput !=
                                                           _isDragHoveringInput) {
                                                         HapticFeedback
