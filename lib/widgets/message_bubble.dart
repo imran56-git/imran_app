@@ -1,13 +1,27 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math' as math;
 import 'package:audioplayers/audioplayers.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../models/message_model.dart';
 import '../screens/full_screen_media_viewer.dart';
-import '../services/chat_service.dart';
-import 'chat_album_grid.dart';
 import 'expandable_chat_text.dart';
+
+class _ResolvedImageSource {
+  final String? localPath;
+  final String? networkUrl;
+
+  const _ResolvedImageSource({this.localPath, this.networkUrl});
+
+  String get preferredPathOrUrl {
+    if (localPath != null && localPath!.isNotEmpty) {
+      return localPath!;
+    }
+    return networkUrl ?? '';
+  }
+}
 
 class MessageBubble extends StatefulWidget {
   final MessageModel message;
@@ -38,7 +52,6 @@ class _MessageBubbleState extends State<MessageBubble> {
   StreamSubscription? _durationSubscription;
   StreamSubscription? _positionSubscription;
 
-  final ChatService _chatService = ChatService();
   bool _isPlaying = false;
   Duration _duration = Duration.zero;
   Duration _position = Duration.zero;
@@ -171,6 +184,37 @@ class _MessageBubbleState extends State<MessageBubble> {
     super.dispose();
   }
 
+  bool get _isUploading {
+    final status = widget.message.status.toLowerCase();
+    final metaUploading = widget.message.mediaMetaData?['isUploading'] == true;
+    return metaUploading ||
+        status == 'sending' ||
+        status == 'pending' ||
+        status == 'uploading';
+  }
+
+  String _cleanLocalPath(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith('file://')) {
+      return Uri.parse(trimmed).toFilePath();
+    }
+    return trimmed;
+  }
+
+  bool _isRemoteUrl(String value) {
+    final lower = value.trim().toLowerCase();
+    return lower.startsWith('http://') || lower.startsWith('https://');
+  }
+
+  bool _localFileExists(String path) {
+    if (path.trim().isEmpty || _isRemoteUrl(path)) return false;
+    try {
+      return File(_cleanLocalPath(path)).existsSync();
+    } catch (_) {
+      return false;
+    }
+  }
+
   String _formatTime(DateTime? date) {
     if (date == null) return '';
     final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
@@ -253,13 +297,29 @@ class _MessageBubbleState extends State<MessageBubble> {
   }
 
   Future<void> _toggleAudio() async {
-    if (widget.message.content.trim().isEmpty) return;
+    final String? metaLocal =
+        widget.message.mediaMetaData?['localFilePath']?.toString();
+    final String content = widget.message.content.trim();
+
+    String? localPlayablePath;
+    if (metaLocal != null && _localFileExists(metaLocal)) {
+      localPlayablePath = _cleanLocalPath(metaLocal);
+    } else if (_localFileExists(content)) {
+      localPlayablePath = _cleanLocalPath(content);
+    }
+
+    if (localPlayablePath == null && !_isRemoteUrl(content)) return;
+
     try {
       if (_isPlaying) {
         await _audioPlayer.pause();
       } else {
         await _audioPlayer.setPlaybackRate(_playbackSpeed);
-        await _audioPlayer.play(UrlSource(widget.message.content));
+        if (localPlayablePath != null) {
+          await _audioPlayer.play(DeviceFileSource(localPlayablePath));
+        } else {
+          await _audioPlayer.play(UrlSource(content));
+        }
       }
     } catch (e) {
       debugPrint('Audio play error: $e');
@@ -297,41 +357,89 @@ class _MessageBubbleState extends State<MessageBubble> {
     }
   }
 
-  List<String> _extractImageUrls() {
-    if (widget.message.mediaUrls != null && widget.message.mediaUrls!.isNotEmpty) {
-      return widget.message.mediaUrls!;
+  List<_ResolvedImageSource> _resolveImageSources() {
+    final List<String> localCandidates = [];
+    final List<String> remoteCandidates = [];
+    final meta = widget.message.mediaMetaData;
+
+    void addCandidate(String raw) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty) return;
+      if (_isRemoteUrl(trimmed)) {
+        if (!remoteCandidates.contains(trimmed)) {
+          remoteCandidates.add(trimmed);
+        }
+      } else {
+        final cleaned = _cleanLocalPath(trimmed);
+        if (cleaned.isNotEmpty && !localCandidates.contains(cleaned)) {
+          localCandidates.add(cleaned);
+        }
+      }
     }
 
-    final meta = widget.message.mediaMetaData;
+    if (meta != null) {
+      if (meta['localFilePaths'] is List) {
+        for (final item in (meta['localFilePaths'] as List)) {
+          if (item != null) addCandidate(item.toString());
+        }
+      }
+      if (meta['localFilePath'] != null) {
+        addCandidate(meta['localFilePath'].toString());
+      }
+    }
+
+    if (widget.message.mediaUrls != null &&
+        widget.message.mediaUrls!.isNotEmpty) {
+      for (final item in widget.message.mediaUrls!) {
+        addCandidate(item);
+      }
+    }
+
     if (meta != null) {
       if (meta['imageUrls'] is List) {
-        return (meta['imageUrls'] as List)
-            .map((e) => e.toString().trim())
-            .where((e) => e.isNotEmpty)
-            .toList();
+        for (final item in (meta['imageUrls'] as List)) {
+          if (item != null) addCandidate(item.toString());
+        }
       }
       if (meta['images'] is List) {
-        return (meta['images'] as List)
-            .map((e) => e.toString().trim())
-            .where((e) => e.isNotEmpty)
-            .toList();
+        for (final item in (meta['images'] as List)) {
+          if (item != null) addCandidate(item.toString());
+        }
       }
     }
 
     final content = widget.message.content.trim();
-    if (content.contains(',')) {
-      final split = content
-          .split(',')
-          .map((e) => e.trim())
-          .where((e) => e.startsWith('http'))
-          .toList();
-      if (split.length > 1) return split;
+    if (content.isNotEmpty) {
+      if (content.contains(',')) {
+        for (final part in content.split(',')) {
+          addCandidate(part);
+        }
+      } else {
+        addCandidate(content);
+      }
     }
 
-    if (content.isNotEmpty && content.startsWith('http')) {
-      return [content];
+    final int count = math.max(localCandidates.length, remoteCandidates.length);
+    final List<_ResolvedImageSource> resolved = [];
+
+    for (int i = 0; i < count; i++) {
+      final String? candidateLocal =
+          i < localCandidates.length ? localCandidates[i] : null;
+      final String? validLocal =
+          (candidateLocal != null && _localFileExists(candidateLocal))
+              ? candidateLocal
+              : null;
+      final String? remote =
+          i < remoteCandidates.length ? remoteCandidates[i] : null;
+
+      if (validLocal != null || (remote != null && remote.isNotEmpty)) {
+        resolved.add(
+          _ResolvedImageSource(localPath: validLocal, networkUrl: remote),
+        );
+      }
     }
-    return [];
+
+    return resolved;
   }
 
   void _showReactionsSummarySheet() {
@@ -465,7 +573,17 @@ class _MessageBubbleState extends State<MessageBubble> {
 
     Widget iconWidget;
 
-    if (status == 'seen' || status == 'read' || isSeenByOthers) {
+    if (_isUploading) {
+      iconWidget = const SizedBox(
+        key: ValueKey('sending_status'),
+        width: 11,
+        height: 11,
+        child: CircularProgressIndicator(
+          strokeWidth: 1.6,
+          color: Color(0xFF64748B),
+        ),
+      );
+    } else if (status == 'seen' || status == 'read' || isSeenByOthers) {
       iconWidget = Container(
         key: const ValueKey('seen_status'),
         padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 1),
@@ -521,11 +639,20 @@ class _MessageBubbleState extends State<MessageBubble> {
             child: CircleAvatar(
               radius: 18,
               backgroundColor: _brandBlue,
-              child: Icon(
-                _isPlaying ? Icons.pause : Icons.play_arrow_rounded,
-                color: Colors.white,
-                size: 20,
-              ),
+              child: _isUploading
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : Icon(
+                      _isPlaying ? Icons.pause : Icons.play_arrow_rounded,
+                      color: Colors.white,
+                      size: 20,
+                    ),
             ),
           ),
           const SizedBox(width: 10),
@@ -546,9 +673,11 @@ class _MessageBubbleState extends State<MessageBubble> {
               ),
               const SizedBox(height: 4),
               Text(
-                _isPlaying || _position.inSeconds > 0
-                    ? "${_position.inSeconds}s / ${_duration.inSeconds}s"
-                    : "Voice Message",
+                _isUploading
+                    ? "Sending voice..."
+                    : (_isPlaying || _position.inSeconds > 0
+                        ? "${_position.inSeconds}s / ${_duration.inSeconds}s"
+                        : "Voice Message"),
                 style: const TextStyle(fontSize: 10, color: Colors.black54),
               ),
             ],
@@ -578,20 +707,353 @@ class _MessageBubbleState extends State<MessageBubble> {
     );
   }
 
+  Widget _buildImagePlaceholder({bool isLoading = false}) {
+    return Container(
+      color: const Color(0xFFE2E8F0),
+      child: Center(
+        child: isLoading
+            ? const SizedBox(
+                width: 22,
+                height: 22,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: _brandBlue,
+                ),
+              )
+            : const Icon(
+                Icons.broken_image_rounded,
+                color: Color(0xFF94A3B8),
+                size: 32,
+              ),
+      ),
+    );
+  }
+
+  Widget _buildNetworkImage(_ResolvedImageSource source) {
+    final String? url = source.networkUrl;
+    if (url == null || url.isEmpty) {
+      return _buildImagePlaceholder();
+    }
+    return Image.network(
+      url,
+      fit: BoxFit.cover,
+      width: double.infinity,
+      height: double.infinity,
+      loadingBuilder: (context, child, loadingProgress) {
+        if (loadingProgress == null) return child;
+        return _buildImagePlaceholder(isLoading: true);
+      },
+      errorBuilder: (_, __, ___) => _buildImagePlaceholder(),
+    );
+  }
+
+  Widget _buildResolvedImageTile(
+    _ResolvedImageSource source, {
+    required VoidCallback onTap,
+    int extraCount = 0,
+  }) {
+    final String? localPath = source.localPath;
+    final bool hasLocal = localPath != null && _localFileExists(localPath);
+
+    final Widget imageWidget = hasLocal
+        ? Image.file(
+            File(_cleanLocalPath(localPath)),
+            fit: BoxFit.cover,
+            width: double.infinity,
+            height: double.infinity,
+            errorBuilder: (_, __, ___) => _buildNetworkImage(source),
+          )
+        : _buildNetworkImage(source);
+
+    return GestureDetector(
+      onTap: onTap,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          imageWidget,
+          if (extraCount > 0)
+            Container(
+              color: Colors.black.withOpacity(0.55),
+              child: Center(
+                child: Text(
+                  '+$extraCount',
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAlbumGrid(List<_ResolvedImageSource> sources) {
+    void openViewer(int index) {
+      final List<String> resolvedPaths = sources
+          .map((s) => s.preferredPathOrUrl)
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (resolvedPaths.isEmpty) return;
+      final String? caption = (widget.message.caption != null &&
+              widget.message.caption!.trim().isNotEmpty)
+          ? widget.message.caption!.trim()
+          : widget.message.mediaMetaData?['caption']?.toString();
+
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => FullScreenMediaViewer(
+            imageUrls: resolvedPaths,
+            initialIndex: index.clamp(0, resolvedPaths.length - 1),
+            caption: caption,
+          ),
+        ),
+      );
+    }
+
+    Widget gridContent;
+    if (sources.length == 1) {
+      final source = sources.first;
+      final String? localPath = source.localPath;
+      final bool hasLocal = localPath != null && _localFileExists(localPath);
+
+      final Widget singleImage = hasLocal
+          ? Image.file(
+              File(_cleanLocalPath(localPath)),
+              fit: BoxFit.cover,
+              width: 240,
+              height: 240,
+              errorBuilder: (_, __, ___) {
+                if (source.networkUrl != null &&
+                    source.networkUrl!.isNotEmpty) {
+                  return Image.network(
+                    source.networkUrl!,
+                    fit: BoxFit.cover,
+                    width: 240,
+                    height: 240,
+                    errorBuilder: (_, __, ___) => SizedBox(
+                      width: 240,
+                      height: 160,
+                      child: _buildImagePlaceholder(),
+                    ),
+                  );
+                }
+                return SizedBox(
+                  width: 240,
+                  height: 160,
+                  child: _buildImagePlaceholder(),
+                );
+              },
+            )
+          : (source.networkUrl != null && source.networkUrl!.isNotEmpty)
+              ? Image.network(
+                  source.networkUrl!,
+                  fit: BoxFit.cover,
+                  width: 240,
+                  height: 240,
+                  loadingBuilder: (context, child, loadingProgress) {
+                    if (loadingProgress == null) return child;
+                    return SizedBox(
+                      width: 240,
+                      height: 180,
+                      child: _buildImagePlaceholder(isLoading: true),
+                    );
+                  },
+                  errorBuilder: (_, __, ___) => SizedBox(
+                    width: 240,
+                    height: 160,
+                    child: _buildImagePlaceholder(),
+                  ),
+                )
+              : SizedBox(
+                  width: 240,
+                  height: 160,
+                  child: _buildImagePlaceholder(),
+                );
+
+      gridContent = GestureDetector(
+        onTap: () => openViewer(0),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            maxWidth: 240,
+            maxHeight: 260,
+            minWidth: 160,
+            minHeight: 120,
+          ),
+          child: singleImage,
+        ),
+      );
+    } else if (sources.length == 2) {
+      gridContent = SizedBox(
+        width: 240,
+        height: 150,
+        child: Row(
+          children: [
+            Expanded(
+              child: _buildResolvedImageTile(
+                sources[0],
+                onTap: () => openViewer(0),
+              ),
+            ),
+            const SizedBox(width: 2),
+            Expanded(
+              child: _buildResolvedImageTile(
+                sources[1],
+                onTap: () => openViewer(1),
+              ),
+            ),
+          ],
+        ),
+      );
+    } else if (sources.length == 3) {
+      gridContent = SizedBox(
+        width: 240,
+        height: 190,
+        child: Row(
+          children: [
+            Expanded(
+              child: _buildResolvedImageTile(
+                sources[0],
+                onTap: () => openViewer(0),
+              ),
+            ),
+            const SizedBox(width: 2),
+            Expanded(
+              child: Column(
+                children: [
+                  Expanded(
+                    child: _buildResolvedImageTile(
+                      sources[1],
+                      onTap: () => openViewer(1),
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Expanded(
+                    child: _buildResolvedImageTile(
+                      sources[2],
+                      onTap: () => openViewer(2),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    } else {
+      final int extra = sources.length - 4;
+      gridContent = SizedBox(
+        width: 240,
+        height: 220,
+        child: Column(
+          children: [
+            Expanded(
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _buildResolvedImageTile(
+                      sources[0],
+                      onTap: () => openViewer(0),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Expanded(
+                    child: _buildResolvedImageTile(
+                      sources[1],
+                      onTap: () => openViewer(1),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 2),
+            Expanded(
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _buildResolvedImageTile(
+                      sources[2],
+                      onTap: () => openViewer(2),
+                    ),
+                  ),
+                  const SizedBox(width: 2),
+                  Expanded(
+                    child: _buildResolvedImageTile(
+                      sources[3],
+                      onTap: () => openViewer(3),
+                      extraCount: extra > 0 ? extra : 0,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(12),
+      child: Stack(
+        children: [
+          gridContent,
+          if (_isUploading)
+            Positioned(
+              right: 8,
+              bottom: 8,
+              child: Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(0.62),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 12,
+                      height: 12,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 1.8,
+                        color: Colors.white,
+                      ),
+                    ),
+                    SizedBox(width: 6),
+                    Text(
+                      'Sending...',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildImageBubble() {
-    final List<String> images = _extractImageUrls();
+    final List<_ResolvedImageSource> sources = _resolveImageSources();
     final String? caption = (widget.message.caption != null &&
             widget.message.caption!.trim().isNotEmpty)
         ? widget.message.caption!.trim()
         : widget.message.mediaMetaData?['caption']?.toString();
 
-    if (images.isEmpty) {
-      return Container(
-        width: 200,
-        height: 120,
-        color: Colors.grey.shade200,
-        child: const Center(
-          child: Icon(Icons.broken_image_rounded, color: Colors.grey, size: 36),
+    if (sources.isEmpty) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: SizedBox(
+          width: 200,
+          height: 120,
+          child: _buildImagePlaceholder(),
         ),
       );
     }
@@ -600,23 +1062,7 @@ class _MessageBubbleState extends State<MessageBubble> {
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
-        ChatAlbumGrid(
-          imageUrls: images,
-          maxWidth: 240.0,
-          borderRadius: BorderRadius.circular(12),
-          onImageTap: (index) {
-            Navigator.push(
-              context,
-              MaterialPageRoute(
-                builder: (_) => FullScreenMediaViewer(
-                  imageUrls: images,
-                  initialIndex: index,
-                  caption: caption,
-                ),
-              ),
-            );
-          },
-        ),
+        _buildAlbumGrid(sources),
         if (caption != null && caption.trim().isNotEmpty) ...[
           const SizedBox(height: 6),
           ExpandableChatText(
@@ -645,7 +1091,9 @@ class _MessageBubbleState extends State<MessageBubble> {
       mainAxisSize: MainAxisSize.min,
       children: [
         InkWell(
-          onTap: () => _openUrl(widget.message.content),
+          onTap: _isRemoteUrl(widget.message.content)
+              ? () => _openUrl(widget.message.content)
+              : null,
           borderRadius: BorderRadius.circular(12),
           child: Container(
             width: 220,
@@ -654,21 +1102,33 @@ class _MessageBubbleState extends State<MessageBubble> {
               color: _primaryNavy,
               borderRadius: BorderRadius.circular(12),
             ),
-            child: const Row(
+            child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
                 CircleAvatar(
                   radius: 20,
                   backgroundColor: _accentBlue,
-                  child: Icon(Icons.play_arrow_rounded,
-                      color: Colors.white, size: 24),
+                  child: _isUploading
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(
+                          Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 24,
+                        ),
                 ),
-                SizedBox(width: 10),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
+                      const Text(
                         "Video Attachment",
                         style: TextStyle(
                           color: Colors.white,
@@ -676,10 +1136,13 @@ class _MessageBubbleState extends State<MessageBubble> {
                           fontSize: 13,
                         ),
                       ),
-                      SizedBox(height: 2),
+                      const SizedBox(height: 2),
                       Text(
-                        "Tap to play video",
-                        style: TextStyle(color: Colors.white70, fontSize: 11),
+                        _isUploading ? "Uploading video..." : "Tap to play video",
+                        style: const TextStyle(
+                          color: Colors.white70,
+                          fontSize: 11,
+                        ),
                       ),
                     ],
                   ),
@@ -709,7 +1172,9 @@ class _MessageBubbleState extends State<MessageBubble> {
     final fileName =
         widget.message.mediaMetaData?['fileName'] ?? "Study Document / PDF";
     return InkWell(
-      onTap: () => _openUrl(widget.message.content),
+      onTap: _isRemoteUrl(widget.message.content)
+          ? () => _openUrl(widget.message.content)
+          : null,
       borderRadius: BorderRadius.circular(12),
       child: Container(
         padding: const EdgeInsets.all(10),
@@ -738,9 +1203,9 @@ class _MessageBubbleState extends State<MessageBubble> {
                     ),
                   ),
                   const SizedBox(height: 2),
-                  const Text(
-                    "Tap to view / download",
-                    style: TextStyle(fontSize: 11, color: Colors.black54),
+                  Text(
+                    _isUploading ? "Uploading..." : "Tap to view / download",
+                    style: const TextStyle(fontSize: 11, color: Colors.black54),
                   ),
                 ],
               ),
