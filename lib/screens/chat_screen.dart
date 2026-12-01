@@ -1,18 +1,15 @@
+```dart
 import 'dart:async';
 import 'dart:developer';
 import 'dart:io';
 import 'dart:ui';
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:intl/intl.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:find_your_best_teacher_today/models/message_model.dart';
-import 'package:find_your_best_teacher_today/screens/media_preview_editor_screen.dart';
 import 'package:find_your_best_teacher_today/services/chat_menu_service.dart';
 import 'package:find_your_best_teacher_today/services/chat_service.dart';
 import 'package:find_your_best_teacher_today/services/local_chat_storage_service.dart';
@@ -24,7 +21,6 @@ import 'package:find_your_best_teacher_today/widgets/chat_popup_menu.dart';
 import 'package:find_your_best_teacher_today/widgets/clear_chat_dialog.dart';
 import 'package:find_your_best_teacher_today/widgets/delete_chat_dialog.dart';
 import 'package:find_your_best_teacher_today/widgets/image_viewer.dart';
-import 'package:find_your_best_teacher_today/widgets/media_shortcut_tray.dart';
 import 'package:find_your_best_teacher_today/widgets/message_bubble.dart';
 import 'package:find_your_best_teacher_today/widgets/permanent_avatar.dart';
 import 'package:find_your_best_teacher_today/widgets/report_dialog.dart';
@@ -60,10 +56,11 @@ class _ChatScreenState extends State<ChatScreen>
   final LocalChatStorageService _localStorage = LocalChatStorageService();
   final ScrollController _scrollController = ScrollController();
   final ImagePicker _imagePicker = ImagePicker();
-  final TextEditingController _captionInputController = TextEditingController();
 
   final ValueNotifier<bool> _showScrollToBottomBtnNotifier =
       ValueNotifier<bool>(false);
+  final ValueNotifier<List<File>> _externalMediaNotifier =
+      ValueNotifier<List<File>>(const <File>[]);
 
   late String _activeChatRoomId;
   Stream<List<MessageModel>>? _messageStream;
@@ -73,14 +70,12 @@ class _ChatScreenState extends State<ChatScreen>
   List<MessageModel> _latestMessages = <MessageModel>[];
   final List<MessageModel> _pendingMessages = <MessageModel>[];
 
-  final List<TrayMediaItem> _stagedTrayItems = <TrayMediaItem>[];
-  final Set<String> _selectedTrayIds = <String>{};
-
   Map<String, dynamic>? _lastUserStatus;
   DocumentSnapshot? _lastTypingDoc;
   bool _chatMetaVerified = false;
   String _chatMetaName = '';
   String _chatMetaPic = '';
+  String _myDisplayName = '';
 
   String? _replyToMessageId;
   String? _replyToText;
@@ -109,7 +104,6 @@ class _ChatScreenState extends State<ChatScreen>
   static const Color _brandBlue = Color(0xFF1E4C7A);
   static const Color _accentBlue = Color(0xFF2563EB);
   static const Color _scaffoldBg = Color(0xFFF8FAFC);
-  static const Color _whatsappGreen = Color(0xFF00A884);
 
   bool get _isOfficialChannel =>
       widget.receiverId == 'OFFICIAL_FYBTT_DESK' ||
@@ -279,7 +273,6 @@ class _ChatScreenState extends State<ChatScreen>
     WidgetsBinding.instance.removeObserver(this);
     _connectivityTimer?.cancel();
     _bounceController.dispose();
-    _captionInputController.dispose();
     if (!_isOfficialChannel) {
       _chatService.updateTypingStatus(
           _activeChatRoomId, widget.currentUserId, false);
@@ -288,6 +281,7 @@ class _ChatScreenState extends State<ChatScreen>
     _scrollController.removeListener(_onScrollChanged);
     _scrollController.dispose();
     _showScrollToBottomBtnNotifier.dispose();
+    _externalMediaNotifier.dispose();
     super.dispose();
   }
 
@@ -370,7 +364,8 @@ class _ChatScreenState extends State<ChatScreen>
     }
 
     try {
-      final cachedMsgs = await _localStorage.getLocalMessages(chatRoomId: _activeChatRoomId);
+      final cachedMsgs =
+          await _localStorage.getLocalMessages(chatRoomId: _activeChatRoomId);
       if (cachedMsgs.isNotEmpty && mounted) {
         setState(() {
           _latestMessages = cachedMsgs;
@@ -435,6 +430,10 @@ class _ChatScreenState extends State<ChatScreen>
               profile['verificationStatus'] == 'verified';
         }
       } catch (_) {}
+
+      if (myName != null && myName.isNotEmpty && mounted) {
+        setState(() => _myDisplayName = myName!);
+      }
 
       String? receiverName;
       String? receiverPic;
@@ -588,300 +587,15 @@ class _ChatScreenState extends State<ChatScreen>
     }
   }
 
-  Future<void> _pickMultiPhotosForTray() async {
+  Future<void> _pickMultiPhotosForComposer() async {
     try {
-      final List<XFile> picked = await _imagePicker.pickMultiImage();
+      final List<XFile> picked =
+          await _imagePicker.pickMultiImage(imageQuality: 80);
       if (picked.isEmpty) return;
-
-      final List<TrayMediaItem> newItems = <TrayMediaItem>[];
-      for (final xFile in picked) {
-        final file = File(xFile.path);
-        final fileName = xFile.name.isNotEmpty
-            ? xFile.name
-            : file.path.split(Platform.pathSeparator).last;
-        newItems.add(
-          TrayMediaItem(
-            id: '${DateTime.now().microsecondsSinceEpoch}_${file.path.hashCode}',
-            file: file,
-            isImage: true,
-            fileName: fileName,
-          ),
-        );
-      }
-
-      setState(() {
-        _stagedTrayItems.addAll(newItems);
-      });
+      _externalMediaNotifier.value =
+          picked.map((xFile) => File(xFile.path)).toList();
     } catch (e) {
       log("Error picking images: $e");
-    }
-  }
-
-  Future<void> _handleTrayItemTap(TrayMediaItem item, int index) async {
-    final result = await Navigator.push<MediaEditorResult>(
-      context,
-      MaterialPageRoute(
-        builder: (_) => MediaPreviewEditorScreen(
-          file: item.file,
-          initialCaption: item.caption ?? _captionInputController.text,
-          isAlbum: _stagedTrayItems.length > 1,
-          albumCount: _stagedTrayItems.length,
-        ),
-      ),
-    );
-
-    if (result != null && mounted) {
-      setState(() {
-        item.file = result.file;
-        if (result.caption.isNotEmpty) {
-          item.caption = result.caption;
-          _captionInputController.text = result.caption;
-        }
-      });
-
-      if (result.sendImmediately) {
-        _executeSendTrayMedia(specificItems: [item]);
-      }
-    }
-  }
-
-  void _handleTrayItemRemove(TrayMediaItem item, int index) {
-    setState(() {
-      _stagedTrayItems.removeAt(index);
-      _selectedTrayIds.remove(item.id);
-    });
-  }
-
-  void _handleTrayItemToggleSelect(String id) {
-    setState(() {
-      if (_selectedTrayIds.contains(id)) {
-        _selectedTrayIds.remove(id);
-      } else {
-        _selectedTrayIds.add(id);
-      }
-    });
-  }
-
-  void _handleTrayClearSelection() {
-    setState(() {
-      _selectedTrayIds.clear();
-    });
-  }
-
-  void _handleTrayClearAll() {
-    setState(() {
-      _stagedTrayItems.clear();
-      _selectedTrayIds.clear();
-      _captionInputController.clear();
-    });
-  }
-
-  Future<File> _compressSingleImageFile(File file) async {
-    try {
-      final tempDir = await getTemporaryDirectory();
-      final targetPath =
-          '${tempDir.path}/cmp_${DateTime.now().microsecondsSinceEpoch}.jpg';
-      final compressedXFile = await FlutterImageCompress.compressAndGetFile(
-        file.absolute.path,
-        targetPath,
-        quality: 72,
-        minWidth: 1080,
-        minHeight: 1080,
-      );
-      if (compressedXFile != null) {
-        return File(compressedXFile.path);
-      }
-    } catch (_) {}
-    return file;
-  }
-
-  void _executeSendTrayMedia({List<TrayMediaItem>? specificItems}) async {
-    if (_stagedTrayItems.isEmpty && (specificItems == null || specificItems.isEmpty)) {
-      return;
-    }
-
-    final List<TrayMediaItem> itemsToSend;
-    if (specificItems != null && specificItems.isNotEmpty) {
-      itemsToSend = List<TrayMediaItem>.from(specificItems);
-      setState(() {
-        _stagedTrayItems.removeWhere((item) => specificItems.any((s) => s.id == item.id));
-        for (final s in specificItems) {
-          _selectedTrayIds.remove(s.id);
-        }
-      });
-    } else if (_selectedTrayIds.isNotEmpty) {
-      itemsToSend = _stagedTrayItems.where((item) => _selectedTrayIds.contains(item.id)).toList();
-      setState(() {
-        _stagedTrayItems.removeWhere((item) => _selectedTrayIds.contains(item.id));
-        _selectedTrayIds.clear();
-      });
-    } else {
-      itemsToSend = List<TrayMediaItem>.from(_stagedTrayItems);
-      setState(() {
-        _stagedTrayItems.clear();
-        _selectedTrayIds.clear();
-      });
-    }
-
-    if (itemsToSend.isEmpty) return;
-
-    final String captionText = _captionInputController.text.trim();
-    _captionInputController.clear();
-
-    final List<String> permanentPaths = <String>[];
-    for (final item in itemsToSend) {
-      final permPath = await _localStorage.copyFileToPermanentStorage(item.file, subFolder: 'sent_media');
-      permanentPaths.add(permPath);
-      item.file = File(permPath);
-    }
-
-    final String localPendingId =
-        'optimistic_${DateTime.now().millisecondsSinceEpoch}_${widget.currentUserId}';
-
-    final MessageModel pendingMsg = MessageModel(
-      messageId: localPendingId,
-      senderId: widget.currentUserId,
-      receiverId: widget.receiverId,
-      content: captionText,
-      type: permanentPaths.length > 1 ? 'album' : 'image',
-      mediaMetaData: {
-        'imageUrls': permanentPaths,
-        'urls': permanentPaths,
-        'localFilePath': permanentPaths.isNotEmpty ? permanentPaths.first : null,
-        'localFilePaths': permanentPaths,
-        'count': permanentPaths.length,
-        'isOptimistic': true,
-        'isUploading': true,
-      },
-      timestamp: DateTime.now(),
-      status: 'sending',
-      isDeletedForEveryone: false,
-      deletedForUsers: const <String>[],
-      starredBy: const <String>[],
-      reactions: const <String, String>{},
-      readBy: [widget.currentUserId],
-      replyToMessageId: _replyToMessageId,
-      replyText: _replyToText,
-    );
-
-    setState(() {
-      _pendingMessages.insert(0, pendingMsg);
-      _replyToMessageId = null;
-      _replyToText = null;
-    });
-
-    _scrollToBottom();
-    _performAsyncMediaUpload(pendingMsg, itemsToSend, permanentPaths, captionText);
-  }
-
-  Future<void> _performAsyncMediaUpload(
-    MessageModel pendingMsg,
-    List<TrayMediaItem> items,
-    List<String> permanentLocalPaths,
-    String caption,
-  ) async {
-    try {
-      final uploadFutures = items.map((item) async {
-        final File compressed = await _compressSingleImageFile(item.file);
-        final String storagePath =
-            'chats/$_activeChatRoomId/images/${DateTime.now().microsecondsSinceEpoch}_${item.fileName}';
-        final storageRef = FirebaseStorage.instance.ref().child(storagePath);
-        final uploadTask = await storageRef.putFile(compressed);
-        return await uploadTask.ref.getDownloadURL();
-      });
-
-      final List<String> remoteUrls = await Future.wait(uploadFutures);
-
-      final docRef = FirebaseFirestore.instance
-          .collection('chats')
-          .doc(_activeChatRoomId)
-          .collection('messages')
-          .doc();
-
-      final Map<String, dynamic> firestorePayload = {
-        'messageId': docRef.id,
-        'senderId': widget.currentUserId,
-        'receiverId': widget.receiverId,
-        'content': caption,
-        'type': remoteUrls.length > 1 ? 'album' : 'image',
-        'mediaMetaData': {
-          'imageUrls': remoteUrls,
-          'urls': remoteUrls,
-          'count': remoteUrls.length,
-        },
-        'timestamp': FieldValue.serverTimestamp(),
-        'isDeletedForEveryone': false,
-        'deletedForUsers': <String>[],
-        'readBy': [widget.currentUserId],
-        'replyToMessageId': pendingMsg.replyToMessageId,
-        'replyText': pendingMsg.replyText,
-        'expiresAt': Timestamp.fromDate(DateTime.now().add(const Duration(days: 7))),
-      };
-
-      final savedLocalMsg = MessageModel(
-        messageId: docRef.id,
-        senderId: widget.currentUserId,
-        receiverId: widget.receiverId,
-        content: caption,
-        type: remoteUrls.length > 1 ? 'album' : 'image',
-        timestamp: DateTime.now(),
-        status: 'sent',
-        isDeletedForEveryone: false,
-        deletedForUsers: const <String>[],
-        starredBy: const <String>[],
-        reactions: const <String, String>{},
-        replyToMessageId: pendingMsg.replyToMessageId,
-        replyText: pendingMsg.replyText,
-        mediaMetaData: {
-          'imageUrls': permanentLocalPaths,
-          'urls': permanentLocalPaths,
-          'localFilePath': permanentLocalPaths.isNotEmpty ? permanentLocalPaths.first : null,
-          'localFilePaths': permanentLocalPaths,
-          'count': permanentLocalPaths.length,
-        },
-      );
-      await _localStorage.saveMessage(savedLocalMsg, _activeChatRoomId);
-
-      await docRef.set(firestorePayload);
-
-      final String summaryText = caption.isNotEmpty
-          ? caption
-          : (remoteUrls.length > 1
-              ? '📷 ${remoteUrls.length} photos'
-              : '📷 Photo');
-
-      await FirebaseFirestore.instance
-          .collection('chats')
-          .doc(_activeChatRoomId)
-          .set({
-        'lastMessage': summaryText,
-        'lastMessageContent': summaryText,
-        'lastMessageTime': FieldValue.serverTimestamp(),
-        'lastMessageSenderId': widget.currentUserId,
-        'unreadCount_${widget.receiverId}': FieldValue.increment(1),
-      }, SetOptions(merge: true));
-
-      if (mounted) {
-        setState(() {
-          _pendingMessages.removeWhere((m) => m.messageId == pendingMsg.messageId);
-        });
-      }
-    } catch (e) {
-      log("Error uploading media payload: $e");
-      if (mounted) {
-        setState(() {
-          final idx = _pendingMessages
-              .indexWhere((m) => m.messageId == pendingMsg.messageId);
-          if (idx != -1) {
-            final oldMeta = Map<String, dynamic>.from(
-                _pendingMessages[idx].mediaMetaData ?? {});
-            oldMeta['isUploading'] = false;
-            oldMeta['hasError'] = true;
-            _pendingMessages[idx] =
-                _pendingMessages[idx].copyWith(mediaMetaData: oldMeta);
-          }
-        });
-      }
     }
   }
 
@@ -1000,8 +714,7 @@ class _ChatScreenState extends State<ChatScreen>
 
   void _scrollToOriginalMessage(String? replyToId) {
     if (replyToId == null || replyToId.isEmpty) return;
-    final index =
-        _latestMessages.indexWhere((m) => m.messageId == replyToId);
+    final index = _latestMessages.indexWhere((m) => m.messageId == replyToId);
     if (index != -1 && _scrollController.hasClients) {
       final targetOffset = (index * 72.0).clamp(
         0.0,
@@ -1063,14 +776,16 @@ class _ChatScreenState extends State<ChatScreen>
       Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (_) => StudentProfileScreen(currentUserId: widget.receiverId),
+          builder: (_) =>
+              StudentProfileScreen(currentUserId: widget.receiverId),
         ),
       );
     } else {
       Navigator.push(
         context,
         MaterialPageRoute(
-          builder: (_) => TeacherProfileScreen(currentUserId: widget.receiverId),
+          builder: (_) =>
+              TeacherProfileScreen(currentUserId: widget.receiverId),
         ),
       );
     }
@@ -1880,9 +1595,8 @@ class _ChatScreenState extends State<ChatScreen>
           _lastUserStatus = statusSnapshot.data;
         }
 
-        String displayName = _chatMetaName.isNotEmpty
-            ? _chatMetaName
-            : widget.receiverName;
+        String displayName =
+            _chatMetaName.isNotEmpty ? _chatMetaName : widget.receiverName;
         String displayPic = _chatMetaPic.isNotEmpty
             ? _chatMetaPic
             : widget.receiverProfilePic.trim();
@@ -2122,12 +1836,13 @@ class _ChatScreenState extends State<ChatScreen>
 
   Widget _buildOptimisticPendingTile(MessageModel message) {
     return TweenAnimationBuilder<double>(
-      duration: const Duration(milliseconds: 260),
+      key: ValueKey(message.messageId),
+      duration: const Duration(milliseconds: 220),
       curve: Curves.easeOutCubic,
       tween: Tween<double>(begin: 0.0, end: 1.0),
       builder: (context, value, child) {
         return Transform.translate(
-          offset: Offset(0, (1 - value) * 20),
+          offset: Offset(0, (1 - value) * 16),
           child: Opacity(
             opacity: value,
             child: child,
@@ -2147,108 +1862,10 @@ class _ChatScreenState extends State<ChatScreen>
     );
   }
 
-  Widget _buildMediaStagingTraySection() {
-    if (_stagedTrayItems.isEmpty) return const SizedBox.shrink();
-
-    return Container(
-      decoration: BoxDecoration(
-        color: Theme.of(context).cardColor,
-        border: Border(
-          top: BorderSide(
-            color: Theme.of(context).dividerColor.withValues(alpha: 0.15),
-          ),
-        ),
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          MediaShortcutTray(
-            items: _stagedTrayItems,
-            selectedIds: _selectedTrayIds,
-            onItemTap: _handleTrayItemTap,
-            onItemRemove: _handleTrayItemRemove,
-            onItemToggleSelect: _handleTrayItemToggleSelect,
-            onClearSelection: _handleTrayClearSelection,
-            onClearAll: _handleTrayClearAll,
-          ),
-          Padding(
-            padding: EdgeInsets.only(
-              left: 12,
-              right: 12,
-              top: 6,
-              bottom: MediaQuery.of(context).padding.bottom + 8,
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    decoration: BoxDecoration(
-                      color: Theme.of(context).colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(
-                        color: Theme.of(context).dividerColor.withValues(alpha: 0.2),
-                      ),
-                    ),
-                    child: TextField(
-                      controller: _captionInputController,
-                      maxLines: 4,
-                      minLines: 1,
-                      style: const TextStyle(fontSize: 14.5),
-                      decoration: InputDecoration(
-                        hintText: _selectedTrayIds.isNotEmpty
-                            ? 'Add a caption for ${_selectedTrayIds.length} selected...'
-                            : 'Add a caption...',
-                        hintStyle: TextStyle(
-                          color: Theme.of(context).hintColor,
-                          fontSize: 14.5,
-                        ),
-                        border: InputBorder.none,
-                        isDense: true,
-                        contentPadding: const EdgeInsets.symmetric(vertical: 10),
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                GestureDetector(
-                  onTap: () {
-                    HapticFeedback.lightImpact();
-                    _executeSendTrayMedia();
-                  },
-                  child: Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(
-                      color: _whatsappGreen,
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: _whatsappGreen.withValues(alpha: 0.35),
-                          blurRadius: 8,
-                          offset: const Offset(0, 2),
-                        ),
-                      ],
-                    ),
-                    child: const Icon(
-                      Icons.send_rounded,
-                      color: Colors.white,
-                      size: 20,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    final bool hasValidCustomBg = _customBgImagePath != null &&
-        File(_customBgImagePath!).existsSync();
+    final bool hasValidCustomBg =
+        _customBgImagePath != null && File(_customBgImagePath!).existsSync();
 
     return PopScope(
       canPop: false,
@@ -2256,10 +1873,6 @@ class _ChatScreenState extends State<ChatScreen>
         if (didPop) return;
         if (_isSelectionMode) {
           _clearMessageSelection();
-          return;
-        }
-        if (_stagedTrayItems.isNotEmpty) {
-          _handleTrayClearAll();
           return;
         }
         if (!_isOfficialChannel) {
@@ -2304,7 +1917,7 @@ class _ChatScreenState extends State<ChatScreen>
                   size: 22,
                 ),
                 tooltip: 'Attach Photos',
-                onPressed: _pickMultiPhotosForTray,
+                onPressed: _pickMultiPhotosForComposer,
               ),
             IconButton(
               icon: const Icon(Icons.wallpaper_rounded,
@@ -2393,7 +2006,8 @@ class _ChatScreenState extends State<ChatScreen>
                         : StreamBuilder<List<MessageModel>>(
                             stream: _messageStream,
                             builder: (context, snapshot) {
-                              if (snapshot.hasError && _latestMessages.isEmpty) {
+                              if (snapshot.hasError &&
+                                  _latestMessages.isEmpty) {
                                 return Center(
                                   child: Text(
                                     'Failed to load messages.',
@@ -2424,7 +2038,8 @@ class _ChatScreenState extends State<ChatScreen>
                                   .toList();
 
                               final totalRenderCount =
-                                  _pendingMessages.length + _latestMessages.length;
+                                  _pendingMessages.length +
+                                      _latestMessages.length;
 
                               if (totalRenderCount == 0) {
                                 return Center(
@@ -2438,7 +2053,8 @@ class _ChatScreenState extends State<ChatScreen>
                                           color: const Color(0xFFE2E8F0)),
                                       boxShadow: [
                                         BoxShadow(
-                                          color: _primaryNavy.withValues(alpha: 0.04),
+                                          color: _primaryNavy
+                                              .withValues(alpha: 0.04),
                                           blurRadius: 12,
                                           offset: const Offset(0, 4),
                                         ),
@@ -2571,7 +2187,8 @@ class _ChatScreenState extends State<ChatScreen>
                                               vertical: 2),
                                           decoration: BoxDecoration(
                                             color: isSelected
-                                                ? _accentBlue.withValues(alpha: 0.14)
+                                                ? _accentBlue
+                                                    .withValues(alpha: 0.14)
                                                 : Colors.transparent,
                                             borderRadius:
                                                 BorderRadius.circular(14),
@@ -2773,9 +2390,7 @@ class _ChatScreenState extends State<ChatScreen>
                           ),
                   ),
                   _buildOfflineBanner(),
-                  if (_stagedTrayItems.isNotEmpty)
-                    _buildMediaStagingTraySection()
-                  else if (_isOfficialChannel)
+                  if (_isOfficialChannel)
                     Container(
                       width: double.infinity,
                       padding: EdgeInsets.only(
@@ -2994,7 +2609,8 @@ class _ChatScreenState extends State<ChatScreen>
                                         boxShadow: [
                                           BoxShadow(
                                             color: _isDragHoveringInput
-                                                ? _accentBlue.withValues(alpha: 0.28)
+                                                ? _accentBlue
+                                                    .withValues(alpha: 0.28)
                                                 : Colors.black
                                                     .withValues(alpha: 0.04),
                                             blurRadius:
@@ -3007,8 +2623,61 @@ class _ChatScreenState extends State<ChatScreen>
                                         chatRoomId: _activeChatRoomId,
                                         senderId: widget.currentUserId,
                                         receiverId: widget.receiverId,
+                                        senderName: _myDisplayName,
+                                        senderRole: widget.isTeacher
+                                            ? 'teacher'
+                                            : 'student',
                                         replyToMessageId: _replyToMessageId,
                                         replyToText: _replyToText,
+                                        externalMediaNotifier:
+                                            _externalMediaNotifier,
+                                        onOptimisticMessageAdded:
+                                            (pendingMsg) {
+                                          if (!mounted) return;
+                                          setState(() {
+                                            _pendingMessages.insert(
+                                                0, pendingMsg);
+                                            _replyToMessageId = null;
+                                            _replyToText = null;
+                                          });
+                                          _scrollToBottom();
+                                        },
+                                        onOptimisticMessageResolved: (
+                                          pendingId, {
+                                          failed = false,
+                                        }) {
+                                          if (!mounted) return;
+                                          setState(() {
+                                            if (!failed) {
+                                              _pendingMessages.removeWhere(
+                                                (m) =>
+                                                    m.messageId == pendingId,
+                                              );
+                                            } else {
+                                              final idx = _pendingMessages
+                                                  .indexWhere(
+                                                (m) =>
+                                                    m.messageId == pendingId,
+                                              );
+                                              if (idx != -1) {
+                                                final oldMeta =
+                                                    Map<String, dynamic>.from(
+                                                  _pendingMessages[idx]
+                                                          .mediaMetaData ??
+                                                      {},
+                                                );
+                                                oldMeta['isUploading'] = false;
+                                                oldMeta['hasError'] = true;
+                                                _pendingMessages[idx] =
+                                                    _pendingMessages[idx]
+                                                        .copyWith(
+                                                  status: 'failed',
+                                                  mediaMetaData: oldMeta,
+                                                );
+                                              }
+                                            }
+                                          });
+                                        },
                                         onCancelReply: () {
                                           setState(() {
                                             _replyToMessageId = null;
