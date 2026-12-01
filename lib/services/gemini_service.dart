@@ -10,8 +10,40 @@ class GeminiService {
   factory GeminiService() => _instance;
   GeminiService._internal();
 
+  static const String _modelName = 'gemini-2.5-flash';
+
   bool _isBusy = false;
   final List<Content> _conversationHistory = [];
+
+  bool _isConfigOrPermissionError(Object error) {
+    final msg = error.toString().toLowerCase();
+    return msg.contains('401') ||
+        msg.contains('403') ||
+        msg.contains('permission') ||
+        msg.contains('denied') ||
+        msg.contains('forbidden') ||
+        msg.contains('unauthorized') ||
+        msg.contains('api key') ||
+        msg.contains('api_key') ||
+        msg.contains('apikey') ||
+        msg.contains('app check') ||
+        msg.contains('appcheck') ||
+        msg.contains('not enabled') ||
+        msg.contains('not initialized') ||
+        msg.contains('unimplemented') ||
+        msg.contains('invalid_argument') ||
+        msg.contains('not found');
+  }
+
+  void _logGeminiError(String context, Object error, StackTrace stackTrace) {
+    if (_isConfigOrPermissionError(error)) {
+      debugPrint(
+        'CRITICAL Gemini configuration/permission error in $context: $error\n$stackTrace',
+      );
+    } else {
+      debugPrint('Gemini $context error: $error');
+    }
+  }
 
   String _buildSystemInstruction([String? customSystemPrompt]) {
     if (customSystemPrompt != null && customSystemPrompt.trim().isNotEmpty) {
@@ -46,8 +78,8 @@ class GeminiService {
     if (aiResponse.trim().isEmpty) return;
     _conversationHistory.add(Content.text(userPrompt));
     _conversationHistory.add(Content.model([TextPart(aiResponse)]));
-    while (_conversationHistory.length > 8) {
-      _conversationHistory.removeAt(0);
+    while (_conversationHistory.length > 8 && _conversationHistory.length >= 2) {
+      _conversationHistory.removeRange(0, 2);
     }
   }
 
@@ -147,7 +179,7 @@ class GeminiService {
     }
 
     final model = FirebaseAI.googleAI().generativeModel(
-      model: 'gemini-2.5-flash',
+      model: _modelName,
       generationConfig: GenerationConfig(
         temperature: 0.1,
         maxOutputTokens: 1024,
@@ -255,8 +287,9 @@ Strict Rules:
             ? ''
             : 'Name Mismatch: Full Name entered ("$expectedFullName") does not match the name on your $selectedDocType ("$extractedName").',
       };
-    } catch (e) {
-      debugPrint('verifyGovernmentIdDocument error: $e');
+    } catch (e, st) {
+      _logGeminiError('verifyGovernmentIdDocument', e, st);
+      if (_isConfigOrPermissionError(e)) rethrow;
       return {
         'isValid': false,
         'detectedDocumentType': 'Invalid',
@@ -360,8 +393,9 @@ Strict Rules:
             ? ''
             : 'Name Mismatch: Candidate name on the certificate ("$candidateName") does not match your Full Name ("$expectedFullName").',
       };
-    } catch (e) {
-      debugPrint('verifyQualificationCertificate error: $e');
+    } catch (e, st) {
+      _logGeminiError('verifyQualificationCertificate', e, st);
+      if (_isConfigOrPermissionError(e)) rethrow;
       return {
         'isValid': false,
         'errorMessage':
@@ -434,8 +468,9 @@ Respond ONLY with a valid JSON object in English using this exact schema:
                 ? 'Face Verification Failed (${similarity.toStringAsFixed(0)}% match): $summary'
                 : 'Face Verification Failed: Live face does not match the photo on your uploaded ID card (${similarity.toStringAsFixed(0)}% similarity, minimum ${minimumSimilarityThreshold.toStringAsFixed(0)}% required).'),
       };
-    } catch (e) {
-      debugPrint('verifyFaceMatchWithIdCard error: $e');
+    } catch (e, st) {
+      _logGeminiError('verifyFaceMatchWithIdCard', e, st);
+      if (_isConfigOrPermissionError(e)) rethrow;
       return {
         'isMatched': false,
         'similarityPercentage': 0.0,
@@ -461,7 +496,7 @@ Respond ONLY with a valid JSON object in English using this exact schema:
 
     try {
       final model = FirebaseAI.googleAI().generativeModel(
-        model: 'gemini-2.5-flash-lite',
+        model: _modelName,
         generationConfig: GenerationConfig(
           temperature: 0.4,
           maxOutputTokens: 800,
@@ -477,25 +512,22 @@ Respond ONLY with a valid JSON object in English using this exact schema:
 
       final response = await model.generateContent(contents);
       final String reply = response.text?.trim() ?? '';
-      if (reply.isNotEmpty) {
-        _recordTurn(prompt, reply);
-        return reply;
+      if (reply.isEmpty) {
+        throw Exception('Empty response received from $_modelName.');
       }
-    } catch (e) {
-      debugPrint('Gemini generateContent error: $e');
-    }
 
-    return 'I apologize, but I encountered a temporary network or quota issue while processing your request. Please try asking again in a moment.';
+      _recordTurn(prompt, reply);
+      return reply;
+    } catch (e, st) {
+      _logGeminiError('generateContent', e, st);
+      rethrow;
+    }
   }
 
   Stream<String> generateContentStream(
     String prompt, {
     String? systemPrompt,
   }) async* {
-    if (_isBusy) {
-      _isBusy = false;
-    }
-
     _isBusy = true;
     try {
       final String cleanPrompt = prompt.trim().toLowerCase();
@@ -513,7 +545,7 @@ Respond ONLY with a valid JSON object in English using this exact schema:
       }
 
       final model = FirebaseAI.googleAI().generativeModel(
-        model: 'gemini-2.5-flash-lite',
+        model: _modelName,
         generationConfig: GenerationConfig(
           temperature: 0.4,
           maxOutputTokens: 800,
@@ -540,12 +572,14 @@ Respond ONLY with a valid JSON object in English using this exact schema:
       }
 
       final String completeText = totalResponse.toString().trim();
-      if (completeText.isNotEmpty) {
-        _recordTurn(prompt, completeText);
+      if (completeText.isEmpty) {
+        throw Exception('Empty stream response received from $_modelName.');
       }
-    } catch (e) {
-      debugPrint('Gemini generateContentStream error: $e');
-      yield 'I apologize, but I encountered a temporary network or quota issue while processing your request. Please try asking again in a moment.';
+
+      _recordTurn(prompt, completeText);
+    } catch (e, st) {
+      _logGeminiError('generateContentStream', e, st);
+      rethrow;
     } finally {
       _isBusy = false;
     }
@@ -555,8 +589,9 @@ Respond ONLY with a valid JSON object in English using this exact schema:
     try {
       final res = await generateContent(prompt);
       return res.trim().isNotEmpty ? res : null;
-    } catch (e) {
-      debugPrint('sendChatMessage error: $e');
+    } catch (e, st) {
+      _logGeminiError('sendChatMessage', e, st);
+      if (_isConfigOrPermissionError(e)) rethrow;
       return 'I am sorry, but I am unable to connect to the educational database right now. Please verify your internet connection and try again.';
     }
   }
