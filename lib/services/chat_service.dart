@@ -1,1710 +1,1585 @@
 import 'dart:async';
-import 'dart:developer';
 import 'dart:io';
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
-import 'package:firebase_storage/firebase_storage.dart';
-import 'package:path/path.dart' as p;
-import '../models/group_model.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_sound/flutter_sound.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
 import '../models/message_model.dart';
-import '../widgets/permanent_avatar.dart';
-import 'local_chat_storage_service.dart';
+import '../screens/media_preview_editor_screen.dart';
+import '../services/chat_service.dart';
+import 'media_shortcut_tray.dart';
 
-class ChatService {
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
-  final FirebaseStorage _storage = FirebaseStorage.instance;
-  final FirebaseAuth _auth = FirebaseAuth.instance;
-  final LocalChatStorageService _localStorage = LocalChatStorageService();
-  final Map<String, DateTime> _recentClientMessages = <String, DateTime>{};
+class ChatInputBar extends StatefulWidget {
+  final String chatRoomId;
+  final String senderId;
+  final String receiverId;
+  final Function(bool) onTypingChanged;
+  final String? replyToMessageId;
+  final String? replyToText;
+  final VoidCallback? onCancelReply;
+  final bool isMutedByTeacher;
+  final String? disabledReasonText;
+  final String initialMessageCategory;
+  final String senderName;
+  final String senderRole;
+  final ValueNotifier<List<File>>? externalMediaNotifier;
+  final void Function(MessageModel pendingMessage)? onOptimisticMessageAdded;
+  final void Function(String pendingMessageId, {bool failed})?
+      onOptimisticMessageResolved;
+  final Future<void> Function(
+          List<File> files, String? caption, String category)?
+      onCustomSendImages;
+  final Future<void> Function(File file, String? caption, String category)?
+      onCustomSendVideo;
+  final Future<void> Function(File file, String fileName, String category)?
+      onCustomSendDocument;
+  final Future<void> Function(File file)? onCustomSendAudio;
 
-  static const String officialSenderId = 'OFFICIAL_FYBTT_DESK';
-  static const String legacyOfficialSenderId = 'fybtt_official';
+  const ChatInputBar({
+    super.key,
+    required this.chatRoomId,
+    required this.senderId,
+    required this.receiverId,
+    required this.onTypingChanged,
+    this.replyToMessageId,
+    this.replyToText,
+    this.onCancelReply,
+    this.isMutedByTeacher = false,
+    this.disabledReasonText,
+    this.initialMessageCategory = 'general',
+    this.senderName = '',
+    this.senderRole = 'student',
+    this.externalMediaNotifier,
+    this.onOptimisticMessageAdded,
+    this.onOptimisticMessageResolved,
+    this.onCustomSendImages,
+    this.onCustomSendVideo,
+    this.onCustomSendDocument,
+    this.onCustomSendAudio,
+  });
 
-  String get _currentUserId => _auth.currentUser?.uid ?? '';
+  @override
+  State<ChatInputBar> createState() => _ChatInputBarState();
+}
 
-  static bool isOfficialFeeThread(String docId, Map<String, dynamic> data) {
-    final String chatId = (data['chatId'] ?? docId).toString().trim();
-    final String lastSenderId = (data['lastSenderId'] ?? '').toString().trim();
-    final String teacherId = (data['teacherId'] ?? '').toString().trim();
-    final String senderId = (data['senderId'] ?? '').toString().trim();
-    final String teacherName =
-        (data['teacherName'] ?? '').toString().trim().toLowerCase();
-    final String chatCategory =
-        (data['chatCategory'] ?? '').toString().trim().toLowerCase();
-    final List<dynamic> participants =
-        (data['participants'] as List<dynamic>?) ?? const [];
+class _ChatInputBarState extends State<ChatInputBar> {
+  final TextEditingController _controller = TextEditingController();
+  final FocusNode _focusNode = FocusNode();
+  final ChatService _chatService = ChatService();
+  final ImagePicker _imagePicker = ImagePicker();
 
-    final bool hasOfficialParticipant = participants.any((p) {
-      final id = p.toString().trim();
-      return id == officialSenderId || id == legacyOfficialSenderId;
+  FlutterSoundRecorder? _audioRecorder;
+  bool _isRecorderInitialized = false;
+  String? _activeRecordingPath;
+
+  bool _isTyping = false;
+  bool _isUploading = false;
+  bool _showEmojiPanel = false;
+  bool _isRecordingVoice = false;
+  int _recordingSeconds = 0;
+  Timer? _recordingTimer;
+
+  final List<TrayMediaItem> _trayItems = [];
+
+  String _attachmentCategory = 'general';
+  String? _failedMessageText;
+  String? _failedReplyId;
+  String? _failedReplyText;
+
+  static const Color _primaryNavy = Color(0xFF0F172A);
+  static const Color _brandBlue = Color(0xFF1E4C7A);
+  static const Color _accentBlue = Color(0xFF2563EB);
+
+  static const List<String> _commonEmojis = [
+    '😀', '😂', '😊', '😍', '🤔', '😎', '😢', '😭',
+    '👍', '👎', '👏', '🙏', '🔥', '🎉', '❤️', '💯',
+    '📚', '✏️', '📝', '🎓', '✅', '❌', '⭐', '💡',
+    '📌', '📢', '🏆', '🤝', '🙋‍♂️', '🙋‍♀️', '⏰', '🚀',
+  ];
+
+  static const List<Map<String, String>> _quickStickers = [
+    {'emoji': '📚✨', 'label': 'Study Hard!'},
+    {'emoji': '✅👍', 'label': 'Well Done!'},
+    {'emoji': '❓🙋', 'label': 'I have a doubt'},
+    {'emoji': '📝⏰', 'label': 'Homework Due'},
+    {'emoji': '🎯🏆', 'label': 'Keep Going!'},
+    {'emoji': '🙏📘', 'label': 'Thank You Sir'},
+  ];
+
+  String get _effectiveChatRoomId {
+    final direct = widget.chatRoomId.trim();
+    if (direct.isNotEmpty) {
+      return direct;
+    }
+    return '${widget.receiverId}_${widget.senderId}';
+  }
+
+  bool get _canSend =>
+      _isTyping || _trayItems.isNotEmpty || _controller.text.trim().isNotEmpty;
+
+  @override
+  void initState() {
+    super.initState();
+    _attachmentCategory = widget.initialMessageCategory;
+    _controller.addListener(_onTextChanged);
+    _focusNode.addListener(() {
+      if (_focusNode.hasFocus && _showEmojiPanel && mounted) {
+        setState(() => _showEmojiPanel = false);
+      }
     });
-
-    return data['isOfficial'] == true ||
-        chatId.startsWith('official_desk_') ||
-        docId.startsWith('official_desk_') ||
-        chatCategory == 'official_fees' ||
-        lastSenderId == officialSenderId ||
-        lastSenderId == legacyOfficialSenderId ||
-        teacherId == officialSenderId ||
-        teacherId == legacyOfficialSenderId ||
-        senderId == officialSenderId ||
-        senderId == legacyOfficialSenderId ||
-        teacherName == 'fybtt official' ||
-        hasOfficialParticipant;
+    widget.externalMediaNotifier?.addListener(_onExternalMediaReceived);
   }
 
-  static bool isOfficialChatIdOrReceiver(String chatId,
-      [String receiverId = '']) {
-    final cleanChatId = chatId.trim();
-    final cleanReceiver = receiverId.trim();
-    return cleanChatId.startsWith('official_desk_') ||
-        cleanReceiver == officialSenderId ||
-        cleanReceiver == legacyOfficialSenderId;
-  }
-
-  Future<Map<String, dynamic>?> _safeDocData(
-      String collection, String docId) async {
-    if (docId.trim().isEmpty) return null;
-    try {
-      final doc = await _firestore.collection(collection).doc(docId).get();
-      if (doc.exists && doc.data() != null) return doc.data();
-    } catch (_) {}
-    return null;
-  }
-
-  bool _resolveIsVerified(
-    List<Map<String, dynamic>?> sources, {
-    bool fallback = false,
-  }) {
-    bool hasAnySource = false;
-    for (final src in sources) {
-      if (src == null) continue;
-      hasAnySource = true;
-      if (src['isVerified'] == true ||
-          src['status'] == 'approved' ||
-          src['verificationStatus'] == 'verified') {
-        return true;
-      }
+  @override
+  void didUpdateWidget(covariant ChatInputBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialMessageCategory != widget.initialMessageCategory) {
+      _attachmentCategory = widget.initialMessageCategory;
     }
-    return hasAnySource ? false : fallback;
-  }
-
-  String _pickNonEmpty(
-    List<Map<String, dynamic>?> sources,
-    List<String> keys, {
-    bool excludeGeneric = false,
-  }) {
-    for (final src in sources) {
-      if (src == null) continue;
-      for (final key in keys) {
-        final val = src[key]?.toString().trim() ?? '';
-        if (val.isEmpty) continue;
-        if (excludeGeneric && (val == 'Me' || val == 'User')) continue;
-        return val;
-      }
-    }
-    return '';
-  }
-
-  Future<Map<String, dynamic>?> getUserProfile(
-      String userId, bool isTeacher) async {
-    if (userId.trim().isEmpty) return null;
-    try {
-      final String primaryCollection = isTeacher ? 'teachers' : 'students';
-      final String secondaryCollection = isTeacher ? 'students' : 'teachers';
-
-      var doc =
-          await _firestore.collection(primaryCollection).doc(userId).get();
-      if (doc.exists && doc.data() != null) return doc.data();
-
-      doc = await _firestore.collection(secondaryCollection).doc(userId).get();
-      if (doc.exists && doc.data() != null) return doc.data();
-
-      final userDoc = await _firestore.collection('users').doc(userId).get();
-      return userDoc.data();
-    } catch (e) {
-      _handleError('getUserProfile', e);
-      return null;
+    if (oldWidget.externalMediaNotifier != widget.externalMediaNotifier) {
+      oldWidget.externalMediaNotifier?.removeListener(_onExternalMediaReceived);
+      widget.externalMediaNotifier?.addListener(_onExternalMediaReceived);
     }
   }
 
-  Stream<QuerySnapshot> getUserChatsStream(String userId) {
-    if (userId.trim().isEmpty) {
-      return const Stream.empty();
-    }
-    return _firestore
-        .collection('chats')
-        .where('participants', arrayContains: userId)
-        .snapshots()
-        .handleError((error) {
-      _handleError('getUserChatsStream', error);
-    });
-  }
-
-  Stream<int> getTotalUnreadChatsCountStream(String userId) {
-    if (userId.trim().isEmpty) return Stream.value(0);
-    return _firestore
-        .collection('chats')
-        .where('participants', arrayContains: userId)
-        .snapshots()
-        .map((snapshot) {
-      int total = 0;
-      for (final doc in snapshot.docs) {
-        final data = doc.data();
-        if (data['isGroup'] == true) continue;
-        if (isOfficialFeeThread(doc.id, data)) continue;
-
-        final List<dynamic> deletedBy =
-            (data['deletedBy'] as List<dynamic>?) ?? const [];
-        if (deletedBy.contains(userId)) continue;
-
-        final List<dynamic> archivedBy =
-            (data['archivedBy'] as List<dynamic>?) ?? const [];
-        if (archivedBy.contains(userId)) continue;
-
-        if (data.containsKey('unreadCount_$userId')) {
-          total += (data['unreadCount_$userId'] as num?)?.toInt() ?? 0;
-        } else if (data['unreadFor'] == userId) {
-          total += (data['unreadCount'] as num?)?.toInt() ?? 0;
-        }
-      }
-      return total;
-    }).handleError((e) {
-      _handleError('getTotalUnreadChatsCountStream', e);
-    });
-  }
-
-  Stream<int> getTotalUnreadFeesCountStream(String userId) {
-    if (userId.trim().isEmpty) return Stream.value(0);
-    return _firestore
-        .collection('chats')
-        .where('participants', arrayContains: userId)
-        .snapshots()
-        .map((snapshot) {
-      int total = 0;
-      for (final doc in snapshot.docs) {
-        final data = doc.data();
-        if (data['isGroup'] == true) continue;
-        if (!isOfficialFeeThread(doc.id, data)) continue;
-
-        final List<dynamic> deletedBy =
-            (data['deletedBy'] as List<dynamic>?) ?? const [];
-        if (deletedBy.contains(userId)) continue;
-
-        if (data.containsKey('unreadCount_$userId')) {
-          total += (data['unreadCount_$userId'] as num?)?.toInt() ?? 0;
-        } else if (data['unreadFor'] == userId) {
-          total += (data['unreadCount'] as num?)?.toInt() ?? 0;
-        }
-      }
-      return total;
-    }).handleError((e) {
-      _handleError('getTotalUnreadFeesCountStream', e);
-    });
-  }
-
-  Stream<int> getTotalUnreadGroupsCountStream(String userId) {
-    if (userId.trim().isEmpty) return Stream.value(0);
-    return _firestore
-        .collection('groups')
-        .where('members', arrayContains: userId)
-        .snapshots()
-        .map((snapshot) {
-      int total = 0;
-      for (final doc in snapshot.docs) {
-        final group = GroupModel.fromMap(doc.data(), doc.id);
-        if (group.isDismissed || group.isStudentRemoved(userId)) continue;
-        if (group.archivedByUsers.contains(userId)) continue;
-        total += group.getUnreadCountForUser(userId);
-      }
-      return total;
-    }).handleError((e) {
-      _handleError('getTotalUnreadGroupsCountStream', e);
-    });
-  }
-
-  Future<void> updateOnlineStatus(
-      String userId, bool isOnline, bool isTeacher) async {
-    if (userId.trim().isEmpty) return;
-    try {
-      final Map<String, dynamic> statusData = {
-        'isOnline': isOnline,
-        'status': isOnline ? 'Online' : 'Offline',
-        'lastSeen': FieldValue.serverTimestamp(),
-      };
-
-      await _firestore
-          .collection('users')
-          .doc(userId)
-          .update(statusData)
-          .catchError((_) {});
-      await _firestore
-          .collection('teachers')
-          .doc(userId)
-          .update(statusData)
-          .catchError((_) {});
-      await _firestore
-          .collection('students')
-          .doc(userId)
-          .update(statusData)
-          .catchError((_) {});
-    } catch (e) {
-      _handleError('updateOnlineStatus', e);
-    }
-  }
-
-  Future<void> updateTypingStatus(
-      String chatId, String userId, bool isTyping) async {
-    if (chatId.trim().isEmpty || userId.trim().isEmpty) return;
-    try {
-      await _firestore.collection('typing').doc(chatId).set({
-        userId: isTyping,
-        'lastUpdated': FieldValue.serverTimestamp(),
-      }, SetOptions(merge: true));
-    } catch (e) {
-      _handleError('updateTypingStatus', e);
-    }
-  }
-
-  Stream<bool> getTypingStatusStream(String chatOrGroupId, String otherUserId) {
-    if (chatOrGroupId.trim().isEmpty || otherUserId.trim().isEmpty) {
-      return Stream.value(false);
-    }
-    return _firestore
-        .collection('typing')
-        .doc(chatOrGroupId)
-        .snapshots()
-        .map((doc) {
-      if (!doc.exists || doc.data() == null) return false;
-      return doc.data()![otherUserId] == true;
-    }).handleError((e) {
-      _handleError('getTypingStatusStream', e);
-    });
-  }
-
-  Stream<Map<String, dynamic>> getUserStatusStream(
-      String userId, bool isTeacher) {
-    if (userId.trim().isEmpty) {
-      return Stream.value(
-          {'status': 'Offline', 'lastSeen': null, 'isOnline': false});
-    }
-
-    final String primaryCollection = isTeacher ? 'teachers' : 'students';
-
-    Map<String, dynamic> normalizeProfileMap(Map<String, dynamic> data) {
-      final map = Map<String, dynamic>.from(data);
-      map['status'] =
-          data['status'] ?? (data['isOnline'] == true ? 'Online' : 'Offline');
-      map['isOnline'] = data['isOnline'] == true;
-      map['lastSeen'] = data['lastSeen'] as Timestamp?;
-      map['fullName'] = data['fullName'] ??
-          data['name'] ??
-          data['displayName'] ??
-          data['teacherName'] ??
-          data['studentName'];
-      final String resolvedImageUrl = (data['profileImageUrl'] ??
-              data['photoUrl'] ??
-              data['profilePic'] ??
-              data['profileUrl'] ??
-              '')
-          .toString()
-          .trim();
-      map['profileImageUrl'] = resolvedImageUrl;
-      if (resolvedImageUrl.isNotEmpty) {
-        unawaited(PermanentAvatarStorage.precacheAvatar(
-          userId: userId,
-          imageUrl: resolvedImageUrl,
-        ));
-      }
-      map['isVerified'] = data['isVerified'] == true ||
-          data['status'] == 'approved' ||
-          data['verificationStatus'] == 'verified';
-      return map;
-    }
-
-    return _firestore
-        .collection(primaryCollection)
-        .doc(userId)
-        .snapshots()
-        .asyncMap((doc) async {
-      if (doc.exists && doc.data() != null) {
-        return normalizeProfileMap(doc.data()!);
-      }
-
-      final userData = await _safeDocData('users', userId);
-      if (userData != null) {
-        return normalizeProfileMap(userData);
-      }
-
-      final String altCollection = isTeacher ? 'students' : 'teachers';
-      final altData = await _safeDocData(altCollection, userId);
-      if (altData != null) {
-        return normalizeProfileMap(altData);
-      }
-
-      return {'status': 'Offline', 'lastSeen': null, 'isOnline': false};
-    }).handleError((error) {
-      _handleError('getUserStatusStream', error);
-    });
-  }
-
-  String getChatRoomId(String user1, String user2) {
-    if (user1.trim().isEmpty || user2.trim().isEmpty) return '';
-    return '${user1.trim()}_${user2.trim()}';
-  }
-
-  Future<void> createOrInitializeChat({
-    required String teacherId,
-    required String studentId,
-    required String teacherName,
-    required String studentName,
-    required String teacherImage,
-    required String studentImage,
-    bool? isTeacherVerified,
-    bool? isStudentVerified,
-  }) async {
-    try {
-      final String cleanTeacherId = teacherId.trim();
-      final String cleanStudentId = studentId.trim();
-      final String chatId = '${cleanTeacherId}_$cleanStudentId';
-      final chatRef = _firestore.collection('chats').doc(chatId);
-
-      final results = await Future.wait([
-        chatRef.get(),
-        _safeDocData('teachers', cleanTeacherId),
-        _safeDocData('users', cleanTeacherId),
-        _safeDocData('students', cleanStudentId),
-        _safeDocData('users', cleanStudentId),
-      ]);
-
-      final doc = results[0] as DocumentSnapshot<Map<String, dynamic>>;
-      final teacherData = results[1] as Map<String, dynamic>?;
-      final teacherUserData = results[2] as Map<String, dynamic>?;
-      final studentData = results[3] as Map<String, dynamic>?;
-      final studentUserData = results[4] as Map<String, dynamic>?;
-
-      final existingData = doc.data();
-      final existingProfiles =
-          existingData?['userProfiles'] as Map<String, dynamic>?;
-      final existingTeacherProfile =
-          existingProfiles?[cleanTeacherId] as Map<String, dynamic>?;
-      final existingStudentProfile =
-          existingProfiles?[cleanStudentId] as Map<String, dynamic>?;
-
-      final String resolvedTeacherName = (teacherName.trim().isNotEmpty &&
-              teacherName.trim() != 'Me' &&
-              teacherName.trim() != 'User')
-          ? teacherName.trim()
-          : _pickNonEmpty(
-              [teacherData, teacherUserData],
-              const ['fullName', 'name', 'displayName', 'teacherName'],
-              excludeGeneric: true,
-            );
-
-      final String resolvedStudentName = (studentName.trim().isNotEmpty &&
-              studentName.trim() != 'Me' &&
-              studentName.trim() != 'User')
-          ? studentName.trim()
-          : _pickNonEmpty(
-              [studentData, studentUserData],
-              const ['fullName', 'name', 'displayName', 'studentName'],
-              excludeGeneric: true,
-            );
-
-      final String resolvedTeacherImage = teacherImage.trim().isNotEmpty
-          ? teacherImage.trim()
-          : _pickNonEmpty(
-              [teacherData, teacherUserData],
-              const ['profileImageUrl', 'photoUrl', 'profilePic', 'profileUrl'],
-            );
-
-      final String resolvedStudentImage = studentImage.trim().isNotEmpty
-          ? studentImage.trim()
-          : _pickNonEmpty(
-              [studentData, studentUserData],
-              const ['profileImageUrl', 'photoUrl', 'profilePic', 'profileUrl'],
-            );
-
-      final bool resolvedTeacherVerified = isTeacherVerified ??
-          _resolveIsVerified(
-            [teacherData, teacherUserData],
-            fallback: existingTeacherProfile?['isVerified'] == true,
-          );
-
-      final bool resolvedStudentVerified = isStudentVerified ??
-          _resolveIsVerified(
-            [studentData, studentUserData],
-            fallback: existingStudentProfile?['isVerified'] == true,
-          );
-
-      if (resolvedTeacherImage.isNotEmpty) {
-        unawaited(PermanentAvatarStorage.precacheAvatar(
-          userId: cleanTeacherId,
-          imageUrl: resolvedTeacherImage,
-        ));
-      }
-      if (resolvedStudentImage.isNotEmpty) {
-        unawaited(PermanentAvatarStorage.precacheAvatar(
-          userId: cleanStudentId,
-          imageUrl: resolvedStudentImage,
-        ));
-      }
-
-      final Map<String, dynamic> updateData = {
-        'chatId': chatId,
-        'teacherId': cleanTeacherId,
-        'studentId': cleanStudentId,
-        'participants': [cleanTeacherId, cleanStudentId]..sort(),
-        'isGroup': false,
-      };
-
-      if (resolvedTeacherName.isNotEmpty) {
-        updateData['teacherName'] = resolvedTeacherName;
-      }
-      if (resolvedStudentName.isNotEmpty) {
-        updateData['studentName'] = resolvedStudentName;
-      }
-      if (resolvedTeacherImage.isNotEmpty) {
-        updateData['teacherImage'] = resolvedTeacherImage;
-      }
-      if (resolvedStudentImage.isNotEmpty) {
-        updateData['studentImage'] = resolvedStudentImage;
-      }
-
-      updateData['userProfiles'] = {
-        cleanTeacherId: {
-          if (resolvedTeacherName.isNotEmpty) 'name': resolvedTeacherName,
-          if (resolvedTeacherImage.isNotEmpty) 'image': resolvedTeacherImage,
-          'isVerified': resolvedTeacherVerified,
-        },
-        cleanStudentId: {
-          if (resolvedStudentName.isNotEmpty) 'name': resolvedStudentName,
-          if (resolvedStudentImage.isNotEmpty) 'image': resolvedStudentImage,
-          'isVerified': resolvedStudentVerified,
-        },
-      };
-
-      if (!doc.exists) {
-        updateData['lastMessage'] = 'Chat initialized';
-        updateData['lastMessageContent'] = 'Chat initialized';
-        updateData['lastMessageTime'] = FieldValue.serverTimestamp();
-        updateData['unreadCount'] = 0;
-        updateData['unreadFor'] = '';
-        updateData['pinnedBy'] = [];
-        updateData['mutedBy'] = [];
-        updateData['archivedBy'] = [];
-        updateData['blockedBy'] = [];
-        updateData['createdAt'] = FieldValue.serverTimestamp();
-        await chatRef.set(updateData);
-      } else {
-        await chatRef.set(updateData, SetOptions(merge: true));
-      }
-    } catch (e) {
-      _handleError('createOrInitializeChat', e);
-    }
-  }
-
-  bool _isDuplicateSubmission(String dedupeKey) {
-    final now = DateTime.now();
-    _recentClientMessages.removeWhere(
-        (_, timestamp) => now.difference(timestamp).inSeconds > 5);
-    if (_recentClientMessages.containsKey(dedupeKey)) {
-      return true;
-    }
-    _recentClientMessages[dedupeKey] = now;
-    return false;
-  }
-
-  String _buildMessagePreviewText(
-    String message,
-    String type, {
-    String category = 'general',
-    String? caption,
-    List<String>? mediaUrls,
-  }) {
-    final String cleanCaption = caption?.trim() ?? '';
-    if (category == 'poll' || type == 'poll') return '📊 Poll: $message';
-    if (category == 'quiz' || type == 'quiz') return '📝 Quiz: $message';
-    if (category == 'homework') return '📚 Homework: $message';
-    if (category == 'announcement') return '📢 Announcement: $message';
-    if (category == 'study_material') return '📖 Study Material: $message';
-
-    if (type == 'album') {
-      final count =
-          mediaUrls != null && mediaUrls.isNotEmpty ? mediaUrls.length : 2;
-      return cleanCaption.isNotEmpty
-          ? '🖼️ $count Photos: $cleanCaption'
-          : '🖼️ $count Photos';
-    }
-    if (type == 'image') {
-      return cleanCaption.isNotEmpty ? '📷 Photo: $cleanCaption' : '📷 Photo';
-    }
-    if (type == 'video') {
-      return cleanCaption.isNotEmpty ? '🎥 Video: $cleanCaption' : '🎥 Video';
-    }
-    if (type == 'audio' || type == 'voice') return '🎵 Voice message';
-    if (type == 'document') return '📄 Document';
-    if (type == 'location') return '📍 Location';
-    return message;
-  }
-
-  List<String> extractMediaUrlsFromMessage(MessageModel msg) {
-    final List<String> urls = <String>[];
-    if (msg.mediaUrl != null && msg.mediaUrl!.startsWith('http')) {
-      urls.add(msg.mediaUrl!);
-    }
-    if (msg.mediaUrls != null) {
-      for (final u in msg.mediaUrls!) {
-        if (u.startsWith('http') && !urls.contains(u)) urls.add(u);
-      }
-    }
-    if (msg.mediaMetaData != null) {
-      for (final key in const ['imageUrls', 'urls', 'mediaUrls']) {
-        final raw = msg.mediaMetaData![key];
-        if (raw is List) {
-          for (final item in raw) {
-            final s = item.toString();
-            if (s.startsWith('http') && !urls.contains(s)) {
-              urls.add(s);
-            }
-          }
-        }
-      }
-      for (final key in const [
-        'imageUrl',
-        'audioUrl',
-        'videoUrl',
-        'fileUrl',
-        'url'
-      ]) {
-        final val = msg.mediaMetaData![key]?.toString();
-        if (val != null && val.startsWith('http') && !urls.contains(val)) {
-          urls.add(val);
-        }
-      }
-    }
-    if (msg.content.startsWith('http') && msg.type != 'text') {
-      if (!urls.contains(msg.content)) {
-        urls.add(msg.content);
-      }
-    }
-    return urls;
-  }
-
-  Future<void> deleteFirebaseStorageFilesSafe(List<String> urls) async {
-    for (final url in urls) {
-      if (url.isEmpty || !url.startsWith('http')) continue;
-      try {
-        final ref = _storage.refFromURL(url);
-        await ref.delete();
-      } catch (_) {}
-    }
-  }
-
-  Future<void> sendMessage({
-    required String chatId,
-    required String senderId,
-    required String receiverId,
-    required String message,
-    required String type,
-    String? replyToMessageId,
-    String? replyToText,
-    Map<String, dynamic>? mediaMetaData,
-    String messageCategory = 'general',
-    Map<String, dynamic>? pollData,
-    Map<String, dynamic>? quizData,
-    Map<String, dynamic>? linkPreviewData,
-    bool isForwarded = false,
-    bool isScheduled = false,
-    DateTime? scheduledAt,
-    String? clientMessageId,
-    String? caption,
-    List<String>? mediaUrls,
-  }) async {
-    if (isOfficialChatIdOrReceiver(chatId, receiverId)) {
-      throw Exception('FYBTT official channel is read-only.');
-    }
-
-    try {
-      final String dedupeKey =
-          clientMessageId ?? '${senderId}_${receiverId}_${type}_$message';
-      if (_isDuplicateSubmission(dedupeKey)) return;
-
-      String correctChatId = chatId.trim();
-      if (correctChatId.isEmpty) {
-        correctChatId = '${receiverId}_$senderId';
-      }
-
-      final chatRef = _firestore.collection('chats').doc(correctChatId);
-      final chatDoc = await chatRef.get();
-
-      int disappearingHours = 0;
-      if (chatDoc.exists && chatDoc.data() != null) {
-        final chatData = chatDoc.data()!;
-        if (isOfficialFeeThread(correctChatId, chatData)) {
-          throw Exception('FYBTT official channel is read-only.');
-        }
-        final List<dynamic> blockedBy =
-            (chatData['blockedBy'] as List<dynamic>?) ?? const [];
-        if (blockedBy.isNotEmpty) {
-          throw Exception('Cannot send message. This conversation is blocked.');
-        }
-        disappearingHours =
-            (chatData['disappearingDurationHours'] as num?)?.toInt() ?? 0;
-      }
-
-      DateTime expiresAt = DateTime.now().add(const Duration(days: 7));
-      if (disappearingHours > 0) {
-        expiresAt = DateTime.now().add(Duration(hours: disappearingHours));
-      }
-
-      final messageRef = chatRef.collection('messages').doc();
-
-      final Map<String, dynamic> messageData = {
-        'messageId': messageRef.id,
-        'senderId': senderId,
-        'receiverId': receiverId,
-        'content': message,
-        'timestamp': isScheduled && scheduledAt != null
-            ? Timestamp.fromDate(scheduledAt)
-            : FieldValue.serverTimestamp(),
-        'type': type,
-        'status': 'sent',
-        'isDeletedForEveryone': false,
-        'deletedForUsers': <String>[],
-        'starredBy': <String>[],
-        'reactions': <String, dynamic>{},
-        'messageCategory': messageCategory,
-        'isPinned': false,
-        'isForwarded': isForwarded,
-        'deliveredTo': [senderId],
-        'readBy': [senderId],
-        'isScheduled': isScheduled,
-        'scheduledAt':
-            scheduledAt != null ? Timestamp.fromDate(scheduledAt) : null,
-        'expiresAt': Timestamp.fromDate(expiresAt),
-        'clientMessageId': clientMessageId,
-      };
-
-      if (caption != null && caption.trim().isNotEmpty) {
-        messageData['caption'] = caption.trim();
-      }
-      if (mediaUrls != null && mediaUrls.isNotEmpty) {
-        messageData['mediaUrls'] = mediaUrls;
-      }
-      if (replyToMessageId != null) {
-        messageData['replyToMessageId'] = replyToMessageId;
-      }
-      if (replyToText != null) {
-        messageData['replyText'] = replyToText;
-        messageData['replyToText'] = replyToText;
-      }
-      if (mediaMetaData != null) messageData['mediaMetaData'] = mediaMetaData;
-      if (pollData != null) messageData['pollData'] = pollData;
-      if (quizData != null) messageData['quizData'] = quizData;
-      if (linkPreviewData != null) {
-        messageData['linkPreviewData'] = linkPreviewData;
-      }
-
-      final localMsg = MessageModel(
-        messageId: messageRef.id,
-        senderId: senderId,
-        receiverId: receiverId,
-        content: message,
-        type: type,
-        timestamp: DateTime.now(),
-        status: 'sent',
-        isDeletedForEveryone: false,
-        deletedForUsers: const <String>[],
-        starredBy: const <String>[],
-        reactions: const <String, String>{},
-        replyToMessageId: replyToMessageId,
-        replyText: replyToText,
-        mediaMetaData: mediaMetaData,
-        mediaUrl: (type == 'image' ||
-                type == 'video' ||
-                type == 'audio' ||
-                type == 'document' ||
-                type == 'album')
-            ? message
-            : null,
-        mediaUrls: mediaUrls,
-        caption: caption?.trim(),
-        messageCategory: messageCategory,
-        isPinned: false,
-        pollData: pollData,
-        quizData: quizData,
-        clientMessageId: clientMessageId,
-      );
-
-      await _localStorage.saveOutgoingMessageWithPermanentFiles(
-          localMsg, correctChatId);
-
-      final batch = _firestore.batch();
-      batch.set(messageRef, messageData);
-
-      final String previewText = _buildMessagePreviewText(
-        message,
-        type,
-        category: messageCategory,
-        caption: caption,
-        mediaUrls: mediaUrls,
-      );
-
-      int currentUnread = 0;
-      if (chatDoc.exists && chatDoc.data() != null) {
-        final data = chatDoc.data()!;
-        if (data.containsKey('unreadCount_$receiverId')) {
-          currentUnread =
-              (data['unreadCount_$receiverId'] as num?)?.toInt() ?? 0;
-        } else if (data['unreadFor'] == receiverId) {
-          currentUnread = (data['unreadCount'] as num?)?.toInt() ?? 0;
-        }
-      }
-
-      final List<String> sortedParticipants = [senderId, receiverId]..sort();
-
-      final Map<String, dynamic> chatUpdateData = {
-        'chatId': correctChatId,
-        'lastMessage': previewText,
-        'lastMessageContent': previewText,
-        'lastMessageTime': FieldValue.serverTimestamp(),
-        'lastSenderId': senderId,
-        'unreadCount': currentUnread + 1,
-        'unreadFor': receiverId,
-        'unreadCount_$receiverId': currentUnread + 1,
-        'participants': sortedParticipants,
-        'deletedBy': FieldValue.arrayRemove([senderId, receiverId]),
-      };
-
-      batch.set(chatRef, chatUpdateData, SetOptions(merge: true));
-
-      final notificationRef = _firestore.collection('notifications').doc();
-      batch.set(notificationRef, {
-        'notificationId': notificationRef.id,
-        'senderId': senderId,
-        'receiverId': receiverId,
-        'chatId': correctChatId,
-        'title': 'New Message',
-        'body': previewText,
-        'type': type,
-        'mediaUrl': (mediaUrls != null && mediaUrls.isNotEmpty)
-            ? mediaUrls.first
-            : (type == 'image' || type == 'video')
-                ? message
-                : null,
-        'caption': caption?.trim(),
-        'createdAt': FieldValue.serverTimestamp(),
-        'status': 'pending',
-      });
-
-      await batch.commit();
-    } catch (e) {
-      _handleError('sendMessage', e);
-      throw Exception('Failed to send message: $e');
-    }
-  }
-
-  Future<void> sendGroupMessage({
-    required String groupId,
-    required String senderId,
-    required String message,
-    required String type,
-    String? senderName,
-    String? senderRole,
-    String? replyToMessageId,
-    String? replyToText,
-    Map<String, dynamic>? mediaMetaData,
-    String messageCategory = 'general',
-    Map<String, dynamic>? pollData,
-    Map<String, dynamic>? quizData,
-    Map<String, dynamic>? linkPreviewData,
-    bool isForwarded = false,
-    bool isScheduled = false,
-    DateTime? scheduledAt,
-    String? clientMessageId,
-    String? caption,
-    List<String>? mediaUrls,
-  }) async {
-    try {
-      final String dedupeKey =
-          clientMessageId ?? '${senderId}_${groupId}_${type}_$message';
-      if (_isDuplicateSubmission(dedupeKey)) return;
-
-      final groupRef = _firestore.collection('groups').doc(groupId);
-      final groupDoc = await groupRef.get();
-      if (!groupDoc.exists || groupDoc.data() == null) return;
-      final groupData = groupDoc.data()!;
-
-      final messageRef = groupRef.collection('messages').doc();
-
-      final Map<String, dynamic> messageData = {
-        'messageId': messageRef.id,
-        'groupId': groupId,
-        'senderId': senderId,
-        'senderName': senderName ?? '',
-        'senderRole': senderRole ?? 'student',
-        'content': message,
-        'timestamp': isScheduled && scheduledAt != null
-            ? Timestamp.fromDate(scheduledAt)
-            : FieldValue.serverTimestamp(),
-        'type': type,
-        'status': 'sent',
-        'isDeletedForEveryone': false,
-        'deletedForUsers': <String>[],
-        'starredBy': <String>[],
-        'reactions': <String, dynamic>{},
-        'messageCategory': messageCategory,
-        'isPinned': false,
-        'isForwarded': isForwarded,
-        'deliveredTo': [senderId],
-        'readBy': [senderId],
-        'isScheduled': isScheduled,
-        'scheduledAt':
-            scheduledAt != null ? Timestamp.fromDate(scheduledAt) : null,
-        'clientMessageId': clientMessageId,
-      };
-
-      if (caption != null && caption.trim().isNotEmpty) {
-        messageData['caption'] = caption.trim();
-      }
-      if (mediaUrls != null && mediaUrls.isNotEmpty) {
-        messageData['mediaUrls'] = mediaUrls;
-      }
-      if (replyToMessageId != null) {
-        messageData['replyToMessageId'] = replyToMessageId;
-      }
-      if (replyToText != null) {
-        messageData['replyText'] = replyToText;
-        messageData['replyToText'] = replyToText;
-      }
-      if (mediaMetaData != null) messageData['mediaMetaData'] = mediaMetaData;
-      if (pollData != null) messageData['pollData'] = pollData;
-      if (quizData != null) messageData['quizData'] = quizData;
-      if (linkPreviewData != null) {
-        messageData['linkPreviewData'] = linkPreviewData;
-      }
-
-      final localMsg = MessageModel(
-        messageId: messageRef.id,
-        senderId: senderId,
-        receiverId: groupId,
-        senderName: senderName ?? '',
-        senderRole: senderRole ?? 'student',
-        content: message,
-        type: type,
-        timestamp: DateTime.now(),
-        status: 'sent',
-        isDeletedForEveryone: false,
-        deletedForUsers: const <String>[],
-        starredBy: const <String>[],
-        reactions: const <String, String>{},
-        replyToMessageId: replyToMessageId,
-        replyText: replyToText,
-        mediaMetaData: mediaMetaData,
-        mediaUrl: (type == 'image' ||
-                type == 'video' ||
-                type == 'audio' ||
-                type == 'document' ||
-                type == 'album')
-            ? message
-            : null,
-        mediaUrls: mediaUrls,
-        caption: caption?.trim(),
-        messageCategory: messageCategory,
-        isPinned: false,
-        pollData: pollData,
-        quizData: quizData,
-        clientMessageId: clientMessageId,
-      );
-
-      await _localStorage.saveOutgoingMessageWithPermanentFiles(
-          localMsg, groupId);
-
-      final batch = _firestore.batch();
-      batch.set(messageRef, messageData);
-
-      final String previewText = _buildMessagePreviewText(
-        message,
-        type,
-        category: messageCategory,
-        caption: caption,
-        mediaUrls: mediaUrls,
-      );
-
-      final members = List<String>.from(groupData['members'] ?? []);
-      final Map<String, dynamic> unreadUpdates = {};
-      for (final member in members) {
-        if (member != senderId) {
-          unreadUpdates['unreadCounts.$member'] = FieldValue.increment(1);
-        }
-      }
-
-      final Map<String, dynamic> groupUpdateData = {
-        'lastMessage': previewText,
-        'lastMessageTime': FieldValue.serverTimestamp(),
-        'lastSenderId': senderId,
-        'lastSenderName': senderName ?? '',
-        ...unreadUpdates,
-      };
-
-      batch.update(groupRef, groupUpdateData);
-      await batch.commit();
-    } catch (e) {
-      _handleError('sendGroupMessage', e);
-      rethrow;
-    }
-  }
-
-  Future<void> sendMediaAlbum({
-    required String chatRoomId,
-    required String senderId,
-    required String receiverId,
-    required List<File> files,
-    String? caption,
-    String messageCategory = 'general',
-  }) async {
-    if (files.isEmpty) return;
-
-    if (files.length == 1) {
-      await sendImageFile(
-        chatRoomId: chatRoomId,
-        senderId: senderId,
-        receiverId: receiverId,
-        file: files.first,
-        caption: caption,
-        messageCategory: messageCategory,
-      );
+  void _onExternalMediaReceived() {
+    final files = widget.externalMediaNotifier?.value;
+    if (files == null || files.isEmpty || !mounted) return;
+
+    final List<File> incoming = List<File>.from(files);
+    widget.externalMediaNotifier!.value = const <File>[];
+
+    if (incoming.length == 1 && _trayItems.isEmpty) {
+      _openSinglePhotoPreview(incoming.first);
       return;
     }
 
-    final List<String> localOriginalPaths = files.map((f) => f.path).toList();
-
-    final uploadFutures =
-        files.map((file) => _uploadFileToStorage(file, 'images'));
-    final List<String> uploadedUrls = await Future.wait(uploadFutures);
-
-    await sendMessage(
-      chatId: chatRoomId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: uploadedUrls.first,
-      type: 'album',
-      mediaUrls: uploadedUrls,
-      caption: caption,
-      messageCategory: messageCategory,
-      mediaMetaData: {
-        'imageUrls': uploadedUrls,
-        'urls': uploadedUrls,
-        'localFilePaths': localOriginalPaths,
-        'count': uploadedUrls.length,
-      },
-    );
-  }
-
-  Future<void> markAsSeen(String chatId, String currentUserId) async {
-    try {
-      await _localStorage.markAllMessagesReadLocally(chatId);
-
-      final querySnapshot = await _firestore
-          .collection('chats')
-          .doc(chatId)
-          .collection('messages')
-          .where('receiverId', isEqualTo: currentUserId)
-          .get();
-
-      if (querySnapshot.docs.isNotEmpty) {
-        for (final doc in querySnapshot.docs) {
-          final data = doc.data();
-          data['messageId'] = doc.id;
-          final msg = MessageModel.fromMap(data);
-          await _localStorage.processAndSaveIncomingMessage(msg, chatId);
-          final mediaUrls = extractMediaUrlsFromMessage(msg);
-          await deleteFirebaseStorageFilesSafe(mediaUrls);
-          await doc.reference.delete().catchError((_) {});
-        }
-      }
-
-      await _firestore.collection('chats').doc(chatId).set(
-        {
-          'unreadCount': 0,
-          'unreadFor': '',
-          'unreadCount_$currentUserId': 0,
-        },
-        SetOptions(merge: true),
-      );
-    } catch (e) {
-      _handleError('markAsSeen', e);
-    }
-  }
-
-  Future<void> markGroupMessagesAsSeen(
-      String groupId, String currentUserId) async {
-    if (groupId.trim().isEmpty || currentUserId.trim().isEmpty) return;
-    try {
-      await _localStorage.markAllMessagesReadLocally(groupId);
-
-      final groupRef = _firestore.collection('groups').doc(groupId);
-      await groupRef.set({
-        'unreadCounts': {currentUserId: 0},
-      }, SetOptions(merge: true));
-    } catch (e) {
-      _handleError('markGroupMessagesAsSeen', e);
-    }
-  }
-
-  Future<String> _uploadFileToStorage(File file, String folder) async {
-    try {
-      final fileName =
-          '${DateTime.now().millisecondsSinceEpoch}_${p.basename(file.path)}';
-      final ref = _storage.ref().child('chat_attachments/$folder/$fileName');
-
-      SettableMetadata? metadata;
-      if (folder == 'images') {
-        metadata = SettableMetadata(contentType: 'image/jpeg');
-      } else if (folder == 'videos') {
-        metadata = SettableMetadata(contentType: 'video/mp4');
-      } else if (folder == 'audio') {
-        metadata = SettableMetadata(contentType: 'audio/mpeg');
-      } else if (folder == 'documents') {
-        final extension = p.extension(file.path).toLowerCase();
-        String contentType;
-        switch (extension) {
-          case '.pdf':
-            contentType = 'application/pdf';
-            break;
-          case '.doc':
-            contentType = 'application/msword';
-            break;
-          case '.docx':
-            contentType =
-                'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-            break;
-          case '.xls':
-            contentType = 'application/vnd.ms-excel';
-            break;
-          case '.xlsx':
-            contentType =
-                'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-            break;
-          case '.ppt':
-            contentType = 'application/vnd.ms-powerpoint';
-            break;
-          case '.pptx':
-            contentType =
-                'application/vnd.openxmlformats-officedocument.presentationml.presentation';
-            break;
-          case '.txt':
-            contentType = 'text/plain';
-            break;
-          default:
-            contentType = 'application/octet-stream';
-            break;
-        }
-        metadata = SettableMetadata(contentType: contentType);
-      }
-
-      final uploadTask = await ref.putFile(file, metadata);
-      return await uploadTask.ref.getDownloadURL();
-    } catch (e) {
-      _handleError('_uploadFileToStorage', e);
-      rethrow;
-    }
-  }
-
-  Future<void> sendImageFile({
-    required String chatRoomId,
-    required String senderId,
-    required String receiverId,
-    required File file,
-    String? caption,
-    String messageCategory = 'general',
-  }) async {
-    final url = await _uploadFileToStorage(file, 'images');
-    await sendMessage(
-      chatId: chatRoomId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
-      type: 'image',
-      caption: caption,
-      messageCategory: messageCategory,
-      mediaMetaData: {
-        'imageUrl': url,
-        'localFilePath': file.path,
-      },
-    );
-  }
-
-  Future<void> sendVideoFile({
-    required String chatRoomId,
-    required String senderId,
-    required String receiverId,
-    required File file,
-    String? caption,
-    String messageCategory = 'general',
-  }) async {
-    final url = await _uploadFileToStorage(file, 'videos');
-    await sendMessage(
-      chatId: chatRoomId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
-      type: 'video',
-      caption: caption,
-      messageCategory: messageCategory,
-      mediaMetaData: {
-        'videoUrl': url,
-        'localFilePath': file.path,
-      },
-    );
-  }
-
-  Future<void> sendDocumentFile({
-    required String chatRoomId,
-    required String senderId,
-    required String receiverId,
-    required File file,
-    required String fileName,
-    String messageCategory = 'general',
-  }) async {
-    final url = await _uploadFileToStorage(file, 'documents');
-    await sendMessage(
-      chatId: chatRoomId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
-      type: 'document',
-      mediaMetaData: {
-        'fileName': fileName,
-        'fileUrl': url,
-        'localFilePath': file.path,
-      },
-      messageCategory: messageCategory,
-    );
-  }
-
-  Future<void> sendAudioFile({
-    required String chatRoomId,
-    required String senderId,
-    required String receiverId,
-    required File file,
-  }) async {
-    final url = await _uploadFileToStorage(file, 'audio');
-    await sendMessage(
-      chatId: chatRoomId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
-      type: 'audio',
-      mediaMetaData: {
-        'audioUrl': url,
-        'localFilePath': file.path,
-      },
-    );
-  }
-
-  Stream<List<MessageModel>> getMessages(String chatId) {
-    if (chatId.trim().isEmpty) {
-      return Stream.value(const <MessageModel>[]);
-    }
-
-    late final StreamController<List<MessageModel>> controller;
-    StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? firestoreSub;
-    StreamSubscription<List<MessageModel>>? localSub;
-
-    controller = StreamController<List<MessageModel>>(
-      onListen: () {
-        localSub = _localStorage
-            .streamLocalMessages(chatRoomId: chatId)
-            .listen(
-          (messages) {
-            if (!controller.isClosed) {
-              controller.add(messages);
-            }
-          },
-          onError: (Object error, StackTrace stackTrace) {
-            if (!controller.isClosed) {
-              controller.addError(error, stackTrace);
-            }
-          },
+    setState(() {
+      for (final file in incoming) {
+        final name = file.path.split(Platform.pathSeparator).last;
+        _trayItems.add(
+          TrayMediaItem(
+            id: '${DateTime.now().microsecondsSinceEpoch}_${file.path.hashCode}',
+            file: file,
+            isImage: true,
+            fileName: name,
+          ),
         );
-
-        firestoreSub = _firestore
-            .collection('chats')
-            .doc(chatId)
-            .collection('messages')
-            .snapshots(includeMetadataChanges: false)
-            .listen((snapshot) async {
-          if (snapshot.docs.isNotEmpty) {
-            for (final doc in snapshot.docs) {
-              final data = doc.data();
-              data['messageId'] = doc.id;
-              final msg = MessageModel.fromMap(data);
-
-              if (_currentUserId.isNotEmpty &&
-                  msg.receiverId == _currentUserId) {
-                await _localStorage.processAndSaveIncomingMessage(msg, chatId);
-                final mediaUrls = extractMediaUrlsFromMessage(msg);
-                await deleteFirebaseStorageFilesSafe(mediaUrls);
-                await doc.reference.delete().catchError((_) {});
-              } else if (msg.senderId == _currentUserId) {
-                final alreadyHas =
-                    await _localStorage.hasMessage(msg.messageId);
-                if (!alreadyHas) {
-                  await _localStorage.saveMessage(msg, chatId);
-                }
-              }
-            }
-          }
-        }, onError: (e) {
-          _handleError('getMessages', e);
-        });
-      },
-      onCancel: () async {
-        await firestoreSub?.cancel();
-        await localSub?.cancel();
-      },
-    );
-
-    return controller.stream;
-  }
-
-  Stream<List<MessageModel>> getGroupMessagesStream(
-    String groupId, {
-    String? categoryFilter,
-  }) {
-    if (groupId.trim().isEmpty) {
-      return Stream.value(const <MessageModel>[]);
-    }
-
-    return _localStorage.streamLocalMessages(
-      chatRoomId: groupId,
-      categoryFilter: categoryFilter,
-    );
-  }
-
-  Future<List<MessageModel>> getPaginatedMessages({
-    required String chatOrGroupId,
-    required bool isGroup,
-    DocumentSnapshot? lastDocument,
-    int limit = 30,
-  }) async {
-    try {
-      final localMsgs = await _localStorage.getLocalMessages(
-        chatRoomId: chatOrGroupId,
-        limit: limit,
-      );
-      if (localMsgs.isNotEmpty) {
-        return localMsgs;
       }
-
-      final String rootCollection = isGroup ? 'groups' : 'chats';
-      Query<Map<String, dynamic>> query = _firestore
-          .collection(rootCollection)
-          .doc(chatOrGroupId)
-          .collection('messages')
-          .orderBy('timestamp', descending: true)
-          .limit(limit);
-
-      if (lastDocument != null) {
-        query = query.startAfterDocument(lastDocument);
-      }
-
-      final snap = await query.get();
-      final list = snap.docs.map((doc) {
-        final data = doc.data();
-        data['messageId'] = doc.id;
-        return MessageModel.fromMap(data);
-      }).toList();
-
-      await _localStorage.saveMessagesBatch(list, chatOrGroupId);
-      return list;
-    } catch (e) {
-      _handleError('getPaginatedMessages', e);
-      return const <MessageModel>[];
-    }
-  }
-
-  Future<DocumentReference> _resolveMessageRef(
-      String chatOrGroupId, String messageId,
-      {bool? isGroup}) async {
-    if (isGroup == true) {
-      return _firestore
-          .collection('groups')
-          .doc(chatOrGroupId)
-          .collection('messages')
-          .doc(messageId);
-    }
-    if (isGroup == false) {
-      return _firestore
-          .collection('chats')
-          .doc(chatOrGroupId)
-          .collection('messages')
-          .doc(messageId);
-    }
-
-    final chatMsgRef = _firestore
-        .collection('chats')
-        .doc(chatOrGroupId)
-        .collection('messages')
-        .doc(messageId);
-    final chatMsgSnap = await chatMsgRef.get();
-    if (chatMsgSnap.exists) return chatMsgRef;
-
-    return _firestore
-        .collection('groups')
-        .doc(chatOrGroupId)
-        .collection('messages')
-        .doc(messageId);
-  }
-
-  Future<void> editMessage(String chatId, String messageId, String newText,
-      {bool? isGroup}) async {
-    if (isOfficialChatIdOrReceiver(chatId)) return;
-    try {
-      await _localStorage.updateMessageContentLocally(
-        messageId: messageId,
-        chatRoomId: chatId,
-        newContent: newText,
-      );
-
-      final ref = await _resolveMessageRef(chatId, messageId, isGroup: isGroup);
-      await ref.update({
-        'content': newText,
-        'isEdited': true,
-        'editTimestamp': FieldValue.serverTimestamp(),
-      });
-    } catch (e) {
-      _handleError('editMessage', e);
-    }
-  }
-
-  Future<void> deleteMessageForEveryone(String chatId, String messageId,
-      {bool? isGroup}) async {
-    if (isOfficialChatIdOrReceiver(chatId)) return;
-    try {
-      await _localStorage.deleteMessageForEveryoneLocally(messageId, chatId);
-
-      final ref = await _resolveMessageRef(chatId, messageId, isGroup: isGroup);
-      final snap = await ref.get();
-      if (snap.exists && snap.data() != null) {
-        final data = snap.data() as Map<String, dynamic>;
-        data['messageId'] = snap.id;
-        final msg = MessageModel.fromMap(data);
-        final urls = extractMediaUrlsFromMessage(msg);
-        await deleteFirebaseStorageFilesSafe(urls);
-      }
-      await ref.delete().catchError((_) {});
-    } catch (e) {
-      _handleError('deleteMessageForEveryone', e);
-    }
-  }
-
-  Future<void> deleteMessageForMe(
-      String chatId, String messageId, String userId,
-      {bool? isGroup}) async {
-    if (isOfficialChatIdOrReceiver(chatId)) return;
-    try {
-      await _localStorage.deleteMessageForMeLocally(messageId, chatId, userId);
-
-      final ref = await _resolveMessageRef(chatId, messageId, isGroup: isGroup);
-      await ref.update({
-        'deletedForUsers': FieldValue.arrayUnion([userId]),
-      }).catchError((_) {});
-    } catch (e) {
-      _handleError('deleteMessageForMe', e);
-    }
-  }
-
-  Future<void> reactMessage(
-      String chatId, String messageId, String userId, String emoji,
-      {bool? isGroup}) async {
-    try {
-      final ref = await _resolveMessageRef(chatId, messageId, isGroup: isGroup);
-      await ref.set({
-        'reactions': {userId: emoji}
-      }, SetOptions(merge: true));
-    } catch (e) {
-      _handleError('reactMessage', e);
-    }
-  }
-
-  Future<void> toggleStarMessage({
-    required String chatId,
-    required String messageId,
-    required String userId,
-    required bool star,
-    bool? isGroup,
-  }) async {
-    try {
-      final ref = await _resolveMessageRef(chatId, messageId, isGroup: isGroup);
-      await ref.update({
-        'starredBy': star
-            ? FieldValue.arrayUnion([userId])
-            : FieldValue.arrayRemove([userId]),
-      });
-    } catch (e) {
-      _handleError('toggleStarMessage', e);
-    }
-  }
-
-  Future<void> togglePinChat(String chatId, String userId, bool pin) async {
-    try {
-      await _firestore.collection('chats').doc(chatId).update({
-        'pinnedBy': pin
-            ? FieldValue.arrayUnion([userId])
-            : FieldValue.arrayRemove([userId]),
-      });
-    } catch (e) {
-      _handleError('togglePinChat', e);
-    }
-  }
-
-  Future<void> toggleMuteChat(String chatId, String userId, bool mute) async {
-    try {
-      await _firestore.collection('chats').doc(chatId).update({
-        'mutedBy': mute
-            ? FieldValue.arrayUnion([userId])
-            : FieldValue.arrayRemove([userId]),
-      });
-    } catch (e) {
-      _handleError('toggleMuteChat', e);
-    }
-  }
-
-  Future<void> toggleArchiveChat(
-      String chatId, String userId, bool archive) async {
-    if (isOfficialChatIdOrReceiver(chatId)) return;
-    try {
-      await _firestore.collection('chats').doc(chatId).update({
-        'archivedBy': archive
-            ? FieldValue.arrayUnion([userId])
-            : FieldValue.arrayRemove([userId]),
-      });
-    } catch (e) {
-      _handleError('toggleArchiveChat', e);
-    }
-  }
-
-  Future<void> markChatAsUnread(String chatId, String userId) async {
-    try {
-      await _firestore.collection('chats').doc(chatId).set({
-        'unreadCount_$userId': 1,
-        'unreadFor': userId,
-        'unreadCount': 1,
-      }, SetOptions(merge: true));
-    } catch (e) {
-      _handleError('markChatAsUnread', e);
-    }
-  }
-
-  Future<void> toggleBlockChat(
-      String chatId, String userId, bool block) async {
-    if (isOfficialChatIdOrReceiver(chatId)) return;
-    try {
-      await _firestore.collection('chats').doc(chatId).update({
-        'blockedBy': block
-            ? FieldValue.arrayUnion([userId])
-            : FieldValue.arrayRemove([userId]),
-      });
-    } catch (e) {
-      _handleError('toggleBlockChat', e);
-    }
-  }
-
-  Future<void> reportAbuseOrSpam({
-    required String reporterId,
-    required String targetId,
-    required String targetType,
-    required String reason,
-    String? chatOrGroupId,
-    String? messageId,
-  }) async {
-    try {
-      await _firestore.collection('reports').add({
-        'reporterId': reporterId,
-        'targetId': targetId,
-        'targetType': targetType,
-        'reason': reason,
-        'chatOrGroupId': chatOrGroupId,
-        'messageId': messageId,
-        'status': 'pending',
-        'createdAt': FieldValue.serverTimestamp(),
-      });
-    } catch (e) {
-      _handleError('reportAbuseOrSpam', e);
-    }
-  }
-
-  Stream<List<MessageModel>> getSharedMediaDocsLinksStream({
-    required String chatOrGroupId,
-    required bool isGroup,
-  }) {
-    final String rootCollection = isGroup ? 'groups' : 'chats';
-    return _firestore
-        .collection(rootCollection)
-        .doc(chatOrGroupId)
-        .collection('messages')
-        .orderBy('timestamp', descending: true)
-        .snapshots()
-        .map((snap) {
-      return snap.docs.map((doc) {
-        final data = doc.data();
-        data['messageId'] = doc.id;
-        return MessageModel.fromMap(data);
-      }).where((m) => !m.isDeletedForEveryone).toList();
-    }).handleError((e) {
-      _handleError('getSharedMediaDocsLinksStream', e);
     });
   }
 
-  Future<String> exportChatTranscript({
-    required String chatOrGroupId,
-    required bool isGroup,
-    required String currentUserId,
-    required bool isViewerTeacherOfGroup,
-  }) async {
-    try {
-      final localList = await _localStorage.getLocalMessages(
-        chatRoomId: chatOrGroupId,
-        limit: 500,
-      );
-
-      final StringBuffer buffer = StringBuffer();
-      for (final msg in localList.reversed) {
-        if (msg.isDeletedForEveryone ||
-            msg.deletedForUsers.contains(currentUserId)) {
-          continue;
-        }
-        final senderLabel = isGroup
-            ? msg.getVisibleSenderName(
-                currentUserId: currentUserId,
-                isViewerTeacherOfGroup: isViewerTeacherOfGroup,
-              )
-            : (msg.senderId == currentUserId ? 'Me' : 'Participant');
-        final timeStr =
-            msg.timestamp != null ? msg.timestamp!.toIso8601String() : '';
-        buffer.writeln('[$timeStr] $senderLabel: ${msg.content}');
+  @override
+  void dispose() {
+    widget.externalMediaNotifier?.removeListener(_onExternalMediaReceived);
+    _recordingTimer?.cancel();
+    if (_audioRecorder != null) {
+      if (_audioRecorder!.isRecording) {
+        _audioRecorder!.stopRecorder();
       }
-      return buffer.toString();
-    } catch (e) {
-      _handleError('exportChatTranscript', e);
-      return '';
+      _audioRecorder!.closeRecorder();
+      _audioRecorder = null;
+    }
+    if (_isTyping) {
+      _chatService.updateTypingStatus(
+          _effectiveChatRoomId, widget.senderId, false);
+    }
+    _controller.removeListener(_onTextChanged);
+    _controller.dispose();
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  void _onTextChanged() {
+    final bool typing = _controller.text.trim().isNotEmpty;
+    if (_isTyping != typing) {
+      if (mounted) {
+        setState(() => _isTyping = typing);
+      }
+      widget.onTypingChanged(_isTyping);
+      _chatService.updateTypingStatus(
+          _effectiveChatRoomId, widget.senderId, _isTyping);
     }
   }
 
-  Future<void> replyMessage({
-    required String chatId,
-    required String senderId,
-    required String receiverId,
-    required String message,
-    required String replyToMessageId,
-    String? replyToText,
-  }) async {
-    await sendMessage(
-      chatId: chatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: message,
-      type: 'text',
-      replyToMessageId: replyToMessageId,
-      replyToText: replyToText,
+  void _toggleEmojiPanel() {
+    if (widget.isMutedByTeacher) return;
+    HapticFeedback.lightImpact();
+    if (_showEmojiPanel) {
+      setState(() => _showEmojiPanel = false);
+      _focusNode.requestFocus();
+    } else {
+      FocusScope.of(context).unfocus();
+      setState(() => _showEmojiPanel = true);
+    }
+  }
+
+  void _insertEmoji(String emoji) {
+    HapticFeedback.selectionClick();
+    final text = _controller.text;
+    final selection = _controller.selection;
+    final int start = selection.start >= 0 ? selection.start : text.length;
+    final int end = selection.end >= 0 ? selection.end : text.length;
+    final String newText = text.replaceRange(start, end, emoji);
+    _controller.value = TextEditingValue(
+      text: newText,
+      selection: TextSelection.collapsed(offset: start + emoji.length),
     );
   }
 
-  Future<void> forwardMessage({
-    required String targetChatId,
-    required String senderId,
-    required String receiverId,
-    required String message,
+  Future<void> _sendQuickSticker(String stickerText) async {
+    if (widget.isMutedByTeacher) return;
+    HapticFeedback.lightImpact();
+    setState(() => _showEmojiPanel = false);
+    try {
+      await _chatService.sendMessage(
+        chatId: _effectiveChatRoomId,
+        senderId: widget.senderId,
+        receiverId: widget.receiverId,
+        message: stickerText,
+        type: 'text',
+        replyToMessageId: widget.replyToMessageId,
+        replyToText: widget.replyToText,
+        clientMessageId:
+            '${widget.senderId}_${DateTime.now().millisecondsSinceEpoch}',
+      );
+      if (widget.onCancelReply != null) {
+        widget.onCancelReply!();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to send sticker: $e')),
+        );
+      }
+    }
+  }
+
+  MessageModel _createOptimisticMessage({
     required String type,
+    required String content,
+    String? caption,
+    List<String>? mediaUrls,
     Map<String, dynamic>? mediaMetaData,
-  }) async {
-    await sendMessage(
-      chatId: targetChatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: message,
+  }) {
+    final String nowStamp =
+        '${DateTime.now().microsecondsSinceEpoch}_${widget.senderId}';
+    return MessageModel(
+      messageId: 'pending_$nowStamp',
+      senderId: widget.senderId,
+      receiverId: widget.receiverId,
+      content: content,
+      timestamp: DateTime.now(),
       type: type,
-      mediaMetaData: mediaMetaData,
-      isForwarded: true,
-    );
-  }
-
-  Future<void> sendImage(
-      String chatId, String senderId, String receiverId, String url,
-      {String? caption}) async {
-    await sendMessage(
-      chatId: chatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
-      type: 'image',
+      status: 'sending',
+      isDeletedForEveryone: false,
+      deletedForUsers: const <String>[],
+      starredBy: const <String>[],
+      reactions: const <String, String>{},
+      replyToMessageId: widget.replyToMessageId,
+      replyText: widget.replyToText,
+      mediaMetaData: {
+        ...?mediaMetaData,
+        'isUploading': true,
+      },
+      mediaUrls: mediaUrls,
       caption: caption,
+      senderName: widget.senderName,
+      senderRole: widget.senderRole,
+      messageCategory: _attachmentCategory,
+      deliveredTo: [widget.senderId],
+      readBy: [widget.senderId],
+      clientMessageId: nowStamp,
+      isSyncedWithServer: false,
     );
   }
 
-  Future<void> sendVideo(
-      String chatId, String senderId, String receiverId, String url,
-      {String? caption}) async {
-    await sendMessage(
-      chatId: chatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
-      type: 'video',
-      caption: caption,
+  Future<void> _openSinglePhotoPreview(File singleFile) async {
+    if (!mounted) return;
+    final MediaEditorResult? result = await Navigator.push<MediaEditorResult>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MediaPreviewEditorScreen(file: singleFile),
+      ),
     );
+    if (result != null) {
+      await _sendImagesOptimistically(
+        files: [result.file],
+        caption: result.caption,
+      );
+    }
   }
 
-  Future<void> sendDocument(String chatId, String senderId, String receiverId,
-      String url, String fileName) async {
-    await sendMessage(
-      chatId: chatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
-      type: 'document',
-      mediaMetaData: {'fileName': fileName},
+  Future<void> _sendImagesOptimistically({
+    required List<File> files,
+    required String caption,
+  }) async {
+    if (files.isEmpty) return;
+
+    final String cleanCaption = caption.trim();
+    final List<String> localPaths = files.map((f) => f.path).toList();
+    final MessageModel pendingMsg = _createOptimisticMessage(
+      type: files.length > 1 ? 'album' : 'image',
+      content: cleanCaption.isNotEmpty ? cleanCaption : localPaths.first,
+      caption: cleanCaption.isNotEmpty ? cleanCaption : null,
+      mediaUrls: localPaths,
+      mediaMetaData: {
+        'localFilePath': localPaths.first,
+        'localFilePaths': localPaths,
+        'imageUrls': localPaths,
+        'count': localPaths.length,
+      },
     );
+
+    widget.onOptimisticMessageAdded?.call(pendingMsg);
+    if (widget.onCancelReply != null) {
+      widget.onCancelReply!();
+    }
+
+    if (mounted) setState(() => _isUploading = true);
+    try {
+      if (widget.onCustomSendImages != null) {
+        await widget.onCustomSendImages!(
+          files,
+          cleanCaption.isNotEmpty ? cleanCaption : null,
+          _attachmentCategory,
+        );
+      } else {
+        await _chatService.sendMediaAlbum(
+          chatRoomId: _effectiveChatRoomId,
+          senderId: widget.senderId,
+          receiverId: widget.receiverId,
+          files: files,
+          caption: cleanCaption.isNotEmpty ? cleanCaption : null,
+          messageCategory: _attachmentCategory,
+        );
+      }
+      widget.onOptimisticMessageResolved?.call(pendingMsg.messageId, failed: false);
+    } catch (e) {
+      widget.onOptimisticMessageResolved?.call(pendingMsg.messageId, failed: true);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to send photos: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isUploading = false);
+    }
   }
 
-  Future<void> sendAudio(
-      String chatId, String senderId, String receiverId, String url) async {
-    await sendMessage(
-      chatId: chatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
+  Future<void> _sendAudioOptimistically(File file) async {
+    final MessageModel pendingMsg = _createOptimisticMessage(
       type: 'audio',
+      content: file.path,
+      mediaMetaData: {
+        'localFilePath': file.path,
+      },
+    );
+
+    widget.onOptimisticMessageAdded?.call(pendingMsg);
+    if (widget.onCancelReply != null) {
+      widget.onCancelReply!();
+    }
+
+    if (mounted) setState(() => _isUploading = true);
+    try {
+      if (widget.onCustomSendAudio != null) {
+        await widget.onCustomSendAudio!(file);
+      } else {
+        await _chatService.sendAudioFile(
+          chatRoomId: _effectiveChatRoomId,
+          senderId: widget.senderId,
+          receiverId: widget.receiverId,
+          file: file,
+        );
+      }
+      widget.onOptimisticMessageResolved?.call(pendingMsg.messageId, failed: false);
+    } catch (e) {
+      widget.onOptimisticMessageResolved?.call(pendingMsg.messageId, failed: true);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to send voice note: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isUploading = false);
+    }
+  }
+
+  void _showAttachmentBottomSheet() {
+    if (widget.isMutedByTeacher) return;
+    HapticFeedback.mediumImpact();
+
+    final bool isGroupChat = widget.receiverId == 'group';
+    final List<Map<String, String>> groupCategories = [
+      {'key': 'general', 'label': 'General'},
+      {'key': 'study_material', 'label': 'Study Material'},
+      {'key': 'homework', 'label': 'Homework'},
+      {'key': 'assignment', 'label': 'Assignment'},
+      {'key': 'announcement', 'label': 'Announcement'},
+    ];
+
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: Colors.transparent,
+      isScrollControlled: true,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            return Container(
+              margin: const EdgeInsets.all(16),
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(24),
+                boxShadow: [
+                  BoxShadow(
+                    color: _primaryNavy.withOpacity(0.12),
+                    blurRadius: 20,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text(
+                    "Send Attachment",
+                    style: TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 16,
+                      color: _brandBlue,
+                    ),
+                  ),
+                  if (isGroupChat) ...[
+                    const SizedBox(height: 12),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: groupCategories.map((cat) {
+                          final bool isSel =
+                              _attachmentCategory == cat['key'];
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: ChoiceChip(
+                              label: Text(
+                                cat['label']!,
+                                style: const TextStyle(fontSize: 11.5),
+                              ),
+                              selected: isSel,
+                              selectedColor: _brandBlue.withOpacity(0.15),
+                              labelStyle: TextStyle(
+                                color: isSel ? _brandBlue : Colors.black87,
+                                fontWeight:
+                                    isSel ? FontWeight.bold : FontWeight.normal,
+                              ),
+                              onSelected: (_) {
+                                setSheetState(() {
+                                  _attachmentCategory = cat['key']!;
+                                });
+                                setState(() {
+                                  _attachmentCategory = cat['key']!;
+                                });
+                              },
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  GridView.count(
+                    crossAxisCount: 3,
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    mainAxisSpacing: 16,
+                    crossAxisSpacing: 16,
+                    children: [
+                      _attachmentTile(Icons.photo_library_rounded, "Gallery",
+                          Colors.purple, 'gallery'),
+                      _attachmentTile(Icons.camera_alt_rounded, "Camera",
+                          Colors.pink, 'camera'),
+                      _attachmentTile(Icons.description_rounded,
+                          "PDF / Document", Colors.blue, 'document'),
+                      _attachmentTile(Icons.audiotrack_rounded, "Audio File",
+                          Colors.orange, 'audio'),
+                      _attachmentTile(Icons.video_library_rounded, "Video",
+                          Colors.red, 'video'),
+                      _attachmentTile(Icons.location_on_rounded, "Location",
+                          Colors.teal, 'location'),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
-  Future<void> sendVoice(
-      String chatId, String senderId, String receiverId, String url) async {
-    await sendMessage(
-      chatId: chatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: url,
-      type: 'voice',
+  Widget _attachmentTile(
+      IconData icon, String label, Color color, String type) {
+    return InkWell(
+      onTap: () async {
+        Navigator.pop(context);
+        await _handleAttachmentPick(type);
+      },
+      borderRadius: BorderRadius.circular(16),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          CircleAvatar(
+            radius: 26,
+            backgroundColor: color.withOpacity(0.12),
+            child: Icon(icon, color: color, size: 24),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            label,
+            textAlign: TextAlign.center,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w500,
+              color: Colors.black87,
+            ),
+          ),
+        ],
+      ),
     );
   }
 
-  Future<void> sendLocation(String chatId, String senderId, String receiverId,
-      double latitude, double longitude) async {
-    await sendMessage(
-      chatId: chatId,
-      senderId: senderId,
-      receiverId: receiverId,
-      message: '$latitude,$longitude',
-      type: 'location',
-      mediaMetaData: {'latitude': latitude, 'longitude': longitude},
+  Future<void> _handleAttachmentPick(String type) async {
+    try {
+      if (type == 'gallery') {
+        final List<XFile> images =
+            await _imagePicker.pickMultiImage(imageQuality: 80);
+        if (images.isEmpty) return;
+
+        if (images.length == 1 && _trayItems.isEmpty) {
+          await _openSinglePhotoPreview(File(images.first.path));
+        } else {
+          if (!mounted) return;
+          setState(() {
+            for (final xFile in images) {
+              final file = File(xFile.path);
+              final name = xFile.name.isNotEmpty
+                  ? xFile.name
+                  : file.path.split(Platform.pathSeparator).last;
+              _trayItems.add(
+                TrayMediaItem(
+                  id: '${DateTime.now().microsecondsSinceEpoch}_${file.path.hashCode}',
+                  file: file,
+                  isImage: true,
+                  fileName: name,
+                ),
+              );
+            }
+          });
+          _focusNode.requestFocus();
+        }
+      } else if (type == 'camera') {
+        final XFile? image = await _imagePicker.pickImage(
+          source: ImageSource.camera,
+          imageQuality: 80,
+        );
+        if (image == null || image.path.isEmpty) return;
+        await _openSinglePhotoPreview(File(image.path));
+      } else if (type == 'document') {
+        final FilePickerResult? result = await FilePicker.platform.pickFiles(
+          allowMultiple: true,
+          type: FileType.custom,
+          allowedExtensions: [
+            'pdf',
+            'doc',
+            'docx',
+            'ppt',
+            'pptx',
+            'xls',
+            'xlsx',
+            'txt',
+            'zip'
+          ],
+        );
+        if (result == null || result.files.isEmpty) return;
+        final validFiles = result.files
+            .where((f) => f.path != null && f.path!.isNotEmpty)
+            .toList();
+        if (validFiles.isEmpty) return;
+
+        if (validFiles.length == 1 && _trayItems.isEmpty) {
+          final single = validFiles.first;
+          final singleFile = File(single.path!);
+          if (!mounted) return;
+          final MediaEditorResult? editResult =
+              await Navigator.push<MediaEditorResult>(
+            context,
+            MaterialPageRoute(
+              builder: (_) => MediaPreviewEditorScreen(file: singleFile),
+            ),
+          );
+          if (editResult != null) {
+            await _sendSingleProcessedDocument(
+              file: editResult.file,
+              fileName: single.name,
+              caption: editResult.caption,
+            );
+          }
+        } else {
+          setState(() {
+            for (final f in validFiles) {
+              _trayItems.add(
+                TrayMediaItem(
+                  id: '${DateTime.now().microsecondsSinceEpoch}_${f.name}',
+                  file: File(f.path!),
+                  isImage: false,
+                  fileName: f.name,
+                ),
+              );
+            }
+          });
+        }
+      } else if (type == 'video') {
+        final XFile? video =
+            await _imagePicker.pickVideo(source: ImageSource.gallery);
+        if (video != null && video.path.isNotEmpty) {
+          final singleFile = File(video.path);
+          if (!mounted) return;
+          final MediaEditorResult? result =
+              await Navigator.push<MediaEditorResult>(
+            context,
+            MaterialPageRoute(
+              builder: (_) => MediaPreviewEditorScreen(
+                file: singleFile,
+                isVideo: true,
+              ),
+            ),
+          );
+          if (result != null) {
+            final pendingMsg = _createOptimisticMessage(
+              type: 'video',
+              content: result.file.path,
+              caption: result.caption.trim().isNotEmpty
+                  ? result.caption.trim()
+                  : null,
+              mediaMetaData: {'localFilePath': result.file.path},
+            );
+            widget.onOptimisticMessageAdded?.call(pendingMsg);
+            if (mounted) setState(() => _isUploading = true);
+            try {
+              if (widget.onCustomSendVideo != null) {
+                await widget.onCustomSendVideo!(
+                  result.file,
+                  result.caption.trim().isNotEmpty
+                      ? result.caption.trim()
+                      : null,
+                  _attachmentCategory,
+                );
+              } else {
+                await _chatService.sendVideoFile(
+                  chatRoomId: _effectiveChatRoomId,
+                  senderId: widget.senderId,
+                  receiverId: widget.receiverId,
+                  file: result.file,
+                  caption: result.caption,
+                  messageCategory: _attachmentCategory,
+                );
+              }
+              widget.onOptimisticMessageResolved
+                  ?.call(pendingMsg.messageId, failed: false);
+            } catch (e) {
+              widget.onOptimisticMessageResolved
+                  ?.call(pendingMsg.messageId, failed: true);
+              rethrow;
+            }
+          }
+        }
+      } else if (type == 'audio') {
+        final FilePickerResult? result =
+            await FilePicker.platform.pickFiles(type: FileType.audio);
+        if (result != null &&
+            result.files.isNotEmpty &&
+            result.files.single.path != null &&
+            result.files.single.path!.isNotEmpty) {
+          await _sendAudioOptimistically(File(result.files.single.path!));
+        }
+      } else if (type == 'location') {
+        await _chatService.sendLocation(
+          _effectiveChatRoomId,
+          widget.senderId,
+          widget.receiverId,
+          22.5726,
+          88.3639,
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to process attachment: $e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isUploading = false);
+      }
+    }
+  }
+
+  Future<void> _sendSingleProcessedDocument({
+    required File file,
+    required String fileName,
+    required String caption,
+  }) async {
+    final pendingMsg = _createOptimisticMessage(
+      type: 'document',
+      content: file.path,
+      mediaMetaData: {
+        'fileName': fileName,
+        'localFilePath': file.path,
+      },
+    );
+    widget.onOptimisticMessageAdded?.call(pendingMsg);
+    if (mounted) setState(() => _isUploading = true);
+    try {
+      if (widget.onCustomSendDocument != null) {
+        await widget.onCustomSendDocument!(
+            file, fileName, _attachmentCategory);
+      } else {
+        await _chatService.sendDocumentFile(
+          chatRoomId: _effectiveChatRoomId,
+          senderId: widget.senderId,
+          receiverId: widget.receiverId,
+          file: file,
+          fileName: fileName,
+          messageCategory: _attachmentCategory,
+        );
+      }
+      widget.onOptimisticMessageResolved
+          ?.call(pendingMsg.messageId, failed: false);
+
+      if (caption.trim().isNotEmpty) {
+        await _chatService.sendMessage(
+          chatId: _effectiveChatRoomId,
+          senderId: widget.senderId,
+          receiverId: widget.receiverId,
+          message: caption.trim(),
+          type: 'text',
+          messageCategory: _attachmentCategory,
+        );
+      }
+    } catch (e) {
+      widget.onOptimisticMessageResolved
+          ?.call(pendingMsg.messageId, failed: true);
+    } finally {
+      if (mounted) setState(() => _isUploading = false);
+    }
+  }
+
+  void _removeInlineTrayItem(int index) {
+    if (index < 0 || index >= _trayItems.length) return;
+    HapticFeedback.lightImpact();
+    setState(() {
+      _trayItems.removeAt(index);
+    });
+  }
+
+  void _clearAllTrayItems() {
+    HapticFeedback.lightImpact();
+    setState(() {
+      _trayItems.clear();
+    });
+  }
+
+  Future<void> _sendTrayItemsWithCaption(String captionText) async {
+    final List<TrayMediaItem> itemsToSend = List<TrayMediaItem>.from(_trayItems);
+    if (itemsToSend.isEmpty) return;
+
+    setState(() {
+      _trayItems.clear();
+    });
+
+    final List<TrayMediaItem> imageItems =
+        itemsToSend.where((i) => i.isImage).toList();
+    final List<TrayMediaItem> nonImageItems =
+        itemsToSend.where((i) => !i.isImage).toList();
+
+    if (imageItems.isNotEmpty) {
+      final List<File> files = imageItems.map((i) => i.file).toList();
+      await _sendImagesOptimistically(
+        files: files,
+        caption: captionText,
+      );
+    }
+
+    for (int i = 0; i < nonImageItems.length; i++) {
+      final item = nonImageItems[i];
+      await _sendSingleProcessedDocument(
+        file: item.file,
+        fileName: item.fileName,
+        caption: (imageItems.isEmpty && i == nonImageItems.length - 1)
+            ? captionText
+            : '',
+      );
+    }
+  }
+
+  Future<void> _handleSend() async {
+    if (widget.isMutedByTeacher) return;
+
+    final String text = _controller.text.trim();
+    final bool hasTray = _trayItems.isNotEmpty;
+    if (!hasTray && text.isEmpty) return;
+
+    HapticFeedback.lightImpact();
+    final String? currentReplyId = widget.replyToMessageId;
+    final String? currentReplyText = widget.replyToText;
+
+    _controller.clear();
+    if (mounted) {
+      setState(() {
+        _isTyping = false;
+        _failedMessageText = null;
+      });
+    }
+    widget.onTypingChanged(false);
+    _chatService.updateTypingStatus(
+        _effectiveChatRoomId, widget.senderId, false);
+
+    if (hasTray) {
+      await _sendTrayItemsWithCaption(text);
+      return;
+    }
+
+    if (widget.onCancelReply != null) {
+      widget.onCancelReply!();
+    }
+
+    final String clientMsgId =
+        '${widget.senderId}_${DateTime.now().millisecondsSinceEpoch}';
+
+    try {
+      await _chatService.sendMessage(
+        chatId: _effectiveChatRoomId,
+        senderId: widget.senderId,
+        receiverId: widget.receiverId,
+        message: text,
+        type: 'text',
+        replyToMessageId: currentReplyId,
+        replyToText: currentReplyText,
+        messageCategory: widget.initialMessageCategory,
+        clientMessageId: clientMsgId,
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _failedMessageText = text;
+          _failedReplyId = currentReplyId;
+          _failedReplyText = currentReplyText;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Network error. Tap Retry to resend: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _retryFailedMessage() async {
+    final String? textToRetry = _failedMessageText;
+    if (textToRetry == null || textToRetry.isEmpty) return;
+
+    setState(() => _failedMessageText = null);
+    try {
+      await _chatService.sendMessage(
+        chatId: _effectiveChatRoomId,
+        senderId: widget.senderId,
+        receiverId: widget.receiverId,
+        message: textToRetry,
+        type: 'text',
+        replyToMessageId: _failedReplyId,
+        replyToText: _failedReplyText,
+        messageCategory: widget.initialMessageCategory,
+        clientMessageId:
+            '${widget.senderId}_${DateTime.now().millisecondsSinceEpoch}',
+      );
+    } catch (e) {
+      if (mounted) {
+        setState(() => _failedMessageText = textToRetry);
+      }
+    }
+  }
+
+  Future<void> _startVoiceNoteSession() async {
+    if (widget.isMutedByTeacher || _isRecordingVoice) return;
+
+    final status = await Permission.microphone.request();
+    if (!status.isGranted) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Microphone permission is required to record voice notes'),
+          ),
+        );
+      }
+      return;
+    }
+
+    try {
+      _audioRecorder ??= FlutterSoundRecorder();
+      if (!_isRecorderInitialized) {
+        await _audioRecorder!.openRecorder();
+        _isRecorderInitialized = true;
+      }
+
+      final tempDir = await getTemporaryDirectory();
+      final String outputPath =
+          '${tempDir.path}/voice_${DateTime.now().millisecondsSinceEpoch}.aac';
+
+      await _audioRecorder!.startRecorder(
+        toFile: outputPath,
+        codec: Codec.aacADTS,
+      );
+
+      HapticFeedback.heavyImpact();
+      _recordingTimer?.cancel();
+      if (mounted) {
+        setState(() {
+          _isRecordingVoice = true;
+          _recordingSeconds = 0;
+          _activeRecordingPath = outputPath;
+        });
+      }
+      _recordingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) {
+          setState(() => _recordingSeconds++);
+        }
+      });
+    } catch (e) {
+      _recordingTimer?.cancel();
+      if (mounted) {
+        setState(() {
+          _isRecordingVoice = false;
+          _recordingSeconds = 0;
+          _activeRecordingPath = null;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Unable to start audio recording: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _cancelVoiceNoteSession() async {
+    _recordingTimer?.cancel();
+    final String? pathToDelete = _activeRecordingPath;
+    setState(() {
+      _isRecordingVoice = false;
+      _recordingSeconds = 0;
+      _activeRecordingPath = null;
+    });
+
+    try {
+      if (_audioRecorder != null && _audioRecorder!.isRecording) {
+        await _audioRecorder!.stopRecorder();
+      }
+      if (pathToDelete != null) {
+        final f = File(pathToDelete);
+        if (f.existsSync()) {
+          await f.delete();
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _finishAndSendVoiceNote() async {
+    _recordingTimer?.cancel();
+    final String? fallbackPath = _activeRecordingPath;
+    setState(() {
+      _isRecordingVoice = false;
+      _recordingSeconds = 0;
+      _activeRecordingPath = null;
+    });
+
+    try {
+      String? recordedPath;
+      if (_audioRecorder != null && _audioRecorder!.isRecording) {
+        recordedPath = await _audioRecorder!.stopRecorder();
+      }
+
+      final String? finalPath =
+          (recordedPath != null && recordedPath.trim().isNotEmpty)
+              ? recordedPath.trim()
+              : fallbackPath;
+
+      if (finalPath == null || finalPath.isEmpty) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('No recorded voice note found')),
+          );
+        }
+        return;
+      }
+
+      final File audioFile = File(finalPath);
+      if (!audioFile.existsSync() || audioFile.lengthSync() == 0) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Recorded voice note was empty')),
+          );
+        }
+        return;
+      }
+
+      await _sendAudioOptimistically(audioFile);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Failed to stop and send voice note: $e')),
+        );
+      }
+    }
+  }
+
+  String _formatDuration(int totalSeconds) {
+    final int mins = totalSeconds ~/ 60;
+    final int secs = totalSeconds % 60;
+    return '${mins.toString().padLeft(2, '0')}:${secs.toString().padLeft(2, '0')}';
+  }
+
+  Widget _buildInlineMediaStrip() {
+    if (_trayItems.isEmpty) return const SizedBox.shrink();
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.only(top: 8, bottom: 4),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        border: Border(
+          top: BorderSide(color: Colors.grey.shade200),
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+            child: Row(
+              children: [
+                Text(
+                  '${_trayItems.length} attachment${_trayItems.length > 1 ? 's' : ''} ready',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: _brandBlue,
+                  ),
+                ),
+                const Spacer(),
+                GestureDetector(
+                  onTap: _clearAllTrayItems,
+                  child: const Text(
+                    'Clear all',
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                      color: Colors.redAccent,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 80,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              itemCount: _trayItems.length,
+              separatorBuilder: (_, __) => const SizedBox(width: 8),
+              itemBuilder: (context, index) {
+                final item = _trayItems[index];
+                return Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    Container(
+                      width: 68,
+                      height: 68,
+                      decoration: BoxDecoration(
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(
+                          color: const Color(0xFFCBD5E1),
+                          width: 1,
+                        ),
+                        color: const Color(0xFFF1F5F9),
+                      ),
+                      clipBehavior: Clip.antiAlias,
+                      child: item.isImage
+                          ? Image.file(
+                              item.file,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => const Icon(
+                                Icons.broken_image_rounded,
+                                color: Colors.grey,
+                              ),
+                            )
+                          : Column(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                const Icon(
+                                  Icons.insert_drive_file_rounded,
+                                  color: _brandBlue,
+                                  size: 24,
+                                ),
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.symmetric(horizontal: 4),
+                                  child: Text(
+                                    item.fileName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      fontSize: 9.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: _primaryNavy,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                    ),
+                    Positioned(
+                      top: 3,
+                      right: 3,
+                      child: GestureDetector(
+                        onTap: () => _removeInlineTrayItem(index),
+                        child: Container(
+                          width: 20,
+                          height: 20,
+                          decoration: BoxDecoration(
+                            color: Colors.black.withOpacity(0.72),
+                            shape: BoxShape.circle,
+                            border: Border.all(color: Colors.white, width: 1),
+                          ),
+                          child: const Icon(
+                            Icons.close_rounded,
+                            size: 13,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
     );
   }
 
-  void _handleError(String methodName, dynamic error) {
-    log('[@ChatService] Error inside $methodName: $error');
+  Widget _buildEmojiAndStickerPanel() {
+    if (!_showEmojiPanel) return const SizedBox.shrink();
+
+    return Container(
+      height: 230,
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: const Color(0xFFF8FAFC),
+        border: Border(top: BorderSide(color: Colors.grey.shade200)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            height: 38,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              itemCount: _quickStickers.length,
+              itemBuilder: (context, index) {
+                final item = _quickStickers[index];
+                return Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: ActionChip(
+                    backgroundColor: Colors.blue.shade50,
+                    label: Text(
+                      "${item['emoji']} ${item['label']}",
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: _brandBlue,
+                      ),
+                    ),
+                    onPressed: () =>
+                        _sendQuickSticker("${item['emoji']} ${item['label']}"),
+                  ),
+                );
+              },
+            ),
+          ),
+          const SizedBox(height: 8),
+          Expanded(
+            child: GridView.builder(
+              itemCount: _commonEmojis.length,
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 8,
+                mainAxisSpacing: 6,
+                crossAxisSpacing: 6,
+              ),
+              itemBuilder: (context, index) {
+                final emoji = _commonEmojis[index];
+                return InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => _insertEmoji(emoji),
+                  child: Center(
+                    child: Text(
+                      emoji,
+                      style: const TextStyle(fontSize: 22),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.isMutedByTeacher) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        color: Colors.white,
+        child: SafeArea(
+          top: false,
+          child: Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  enabled: false,
+                  readOnly: true,
+                  decoration: InputDecoration(
+                    hintText: widget.disabledReasonText ?? "Muted by teacher",
+                    hintStyle: TextStyle(
+                      color: Colors.red.shade700,
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                    ),
+                    prefixIcon: Icon(
+                      Icons.mic_off_rounded,
+                      color: Colors.red.shade600,
+                      size: 20,
+                    ),
+                    filled: true,
+                    fillColor: Colors.red.shade50,
+                    contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16, vertical: 12),
+                    disabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(24),
+                      borderSide: BorderSide(color: Colors.red.shade200),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              CircleAvatar(
+                radius: 22,
+                backgroundColor: Colors.grey.shade300,
+                child: Icon(
+                  Icons.send_rounded,
+                  color: Colors.grey.shade500,
+                  size: 20,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_isUploading)
+          const LinearProgressIndicator(
+            backgroundColor: Colors.transparent,
+            valueColor: AlwaysStoppedAnimation<Color>(_brandBlue),
+            minHeight: 2.5,
+          ),
+        if (_failedMessageText != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            color: Colors.red.shade50,
+            child: Row(
+              children: [
+                const Icon(Icons.error_outline_rounded,
+                    color: Colors.redAccent, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    "Failed to send: $_failedMessageText",
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Colors.redAccent,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: _retryFailedMessage,
+                  icon: const Icon(Icons.refresh_rounded, size: 16),
+                  label: const Text("Retry"),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, size: 16, color: Colors.grey),
+                  onPressed: () => setState(() => _failedMessageText = null),
+                ),
+              ],
+            ),
+          ),
+        if (widget.replyToMessageId != null && widget.replyToText != null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            margin: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: const Border(
+                left: BorderSide(color: _brandBlue, width: 4),
+              ),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withOpacity(0.04),
+                  blurRadius: 6,
+                  offset: const Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        "Replying to Message",
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          color: _brandBlue,
+                          fontSize: 12,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        widget.replyToText!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.black.withOpacity(0.85),
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close_rounded,
+                      size: 18, color: Colors.grey),
+                  onPressed: widget.onCancelReply,
+                ),
+              ],
+            ),
+          ),
+        _buildInlineMediaStrip(),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 10.0, vertical: 6.0),
+          child: _isRecordingVoice
+              ? Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: Colors.red.shade50,
+                    borderRadius: BorderRadius.circular(26),
+                    border: Border.all(color: Colors.red.shade200),
+                  ),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.fiber_manual_record_rounded,
+                          color: Colors.redAccent, size: 18),
+                      const SizedBox(width: 8),
+                      Text(
+                        "Voice Note  ${_formatDuration(_recordingSeconds)}",
+                        style: TextStyle(
+                          color: Colors.red.shade700,
+                          fontWeight: FontWeight.bold,
+                          fontSize: 13.5,
+                        ),
+                      ),
+                      const Spacer(),
+                      TextButton(
+                        onPressed: _cancelVoiceNoteSession,
+                        child: const Text(
+                          "Cancel",
+                          style: TextStyle(color: Colors.grey),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      GestureDetector(
+                        onTap: _finishAndSendVoiceNote,
+                        child: Container(
+                          width: 40,
+                          height: 40,
+                          decoration: const BoxDecoration(
+                            color: _accentBlue,
+                            shape: BoxShape.circle,
+                          ),
+                          child: const Icon(
+                            Icons.send_rounded,
+                            color: Colors.white,
+                            size: 19,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              : Row(
+                  children: [
+                    Expanded(
+                      child: Container(
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(26.0),
+                          border: Border.all(color: const Color(0xFFE2E8F0)),
+                          boxShadow: [
+                            BoxShadow(
+                              color: _primaryNavy.withOpacity(0.04),
+                              blurRadius: 8,
+                              offset: const Offset(0, 2),
+                            ),
+                          ],
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 2),
+                              child: IconButton(
+                                icon: Icon(
+                                  _showEmojiPanel
+                                      ? Icons.keyboard_alt_outlined
+                                      : Icons.emoji_emotions_outlined,
+                                  color: _showEmojiPanel
+                                      ? _brandBlue
+                                      : Colors.grey.shade600,
+                                  size: 22,
+                                ),
+                                onPressed: _toggleEmojiPanel,
+                              ),
+                            ),
+                            Expanded(
+                              child: Scrollbar(
+                                child: TextField(
+                                  controller: _controller,
+                                  focusNode: _focusNode,
+                                  keyboardType: TextInputType.multiline,
+                                  minLines: 1,
+                                  maxLines: 5,
+                                  scrollPhysics: const BouncingScrollPhysics(),
+                                  style: const TextStyle(
+                                    fontSize: 14.5,
+                                    color: Color(0xFF0F172A),
+                                  ),
+                                  decoration: InputDecoration(
+                                    hintText: _trayItems.isNotEmpty
+                                        ? 'Add a caption...'
+                                        : 'Type a message...',
+                                    hintStyle: TextStyle(
+                                      color: Colors.grey.shade400,
+                                      fontSize: 14,
+                                    ),
+                                    border: InputBorder.none,
+                                    contentPadding: const EdgeInsets.symmetric(
+                                      vertical: 10.0,
+                                      horizontal: 4,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 2),
+                              child: IconButton(
+                                icon: Icon(Icons.attach_file_rounded,
+                                    color: Colors.grey.shade600, size: 22),
+                                onPressed: _showAttachmentBottomSheet,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8.0),
+                    GestureDetector(
+                      onTap: _canSend ? _handleSend : _startVoiceNoteSession,
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: _canSend ? _accentBlue : _brandBlue,
+                          shape: BoxShape.circle,
+                          boxShadow: [
+                            BoxShadow(
+                              color: (_canSend ? _accentBlue : _brandBlue)
+                                  .withOpacity(0.28),
+                              blurRadius: 8,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
+                        ),
+                        child: Center(
+                          child: AnimatedSwitcher(
+                            duration: const Duration(milliseconds: 220),
+                            transitionBuilder: (child, animation) {
+                              return ScaleTransition(
+                                scale: animation,
+                                child: RotationTransition(
+                                  turns: Tween<double>(begin: 0.75, end: 1.0)
+                                      .animate(animation),
+                                  child: child,
+                                ),
+                              );
+                            },
+                            child: _canSend
+                                ? const Icon(
+                                    Icons.send_rounded,
+                                    key: ValueKey('send_action_btn'),
+                                    color: Colors.white,
+                                    size: 20,
+                                  )
+                                : const Icon(
+                                    Icons.mic_rounded,
+                                    key: ValueKey('mic_action_btn'),
+                                    color: Colors.white,
+                                    size: 20,
+                                  ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+        ),
+        _buildEmojiAndStickerPanel(),
+      ],
+    );
   }
 }
