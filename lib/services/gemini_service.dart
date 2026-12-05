@@ -289,15 +289,13 @@ Strict Rules:
       };
     } catch (e, st) {
       _logGeminiError('verifyGovernmentIdDocument', e, st);
-      if (_isConfigOrPermissionError(e)) rethrow;
       return {
         'isValid': false,
         'detectedDocumentType': 'Invalid',
         'extractedName': '',
         'hasFacePhoto': false,
         'nameMatches': false,
-        'errorMessage':
-            'Unable to scan the uploaded document. Please ensure you have an active internet connection and upload a clear photo of your $selectedDocType.',
+        'errorMessage': 'Original Error: $e',
       };
     }
   }
@@ -395,11 +393,9 @@ Strict Rules:
       };
     } catch (e, st) {
       _logGeminiError('verifyQualificationCertificate', e, st);
-      if (_isConfigOrPermissionError(e)) rethrow;
       return {
         'isValid': false,
-        'errorMessage':
-            'Could not scan this image. Please upload a clear, well-lit photo of your educational qualification certificate.',
+        'errorMessage': 'Original Error: $e',
       };
     }
   }
@@ -470,12 +466,10 @@ Respond ONLY with a valid JSON object in English using this exact schema:
       };
     } catch (e, st) {
       _logGeminiError('verifyFaceMatchWithIdCard', e, st);
-      if (_isConfigOrPermissionError(e)) rethrow;
       return {
         'isMatched': false,
         'similarityPercentage': 0.0,
-        'message':
-            'Could not complete biometric face comparison with ID proof. Please try again with clear lighting.',
+        'message': 'Original Error: $e',
       };
     }
   }
@@ -588,7 +582,9 @@ Respond ONLY with a valid JSON object in English using this exact schema:
   Future<String?> sendChatMessage(String prompt) async {
     try {
       final res = await generateContent(prompt);
-      return res.trim().isNotEmpty ? res : null;
+      return res.trim().isNotEmpty
+          ? res
+          : 'Original Error: Empty response received from $_modelName.';
     } catch (e, st) {
       _logGeminiError('sendChatMessage', e, st);
       return 'Original Error: $e';
