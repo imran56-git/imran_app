@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -16,13 +17,10 @@ class PermanentAvatarStorage {
   static Directory? _avatarDirCache;
   static Future<Directory>? _dirInitFuture;
 
-  /// Sanitizes ownerId so filenames are always filesystem-safe.
   static String _sanitizeOwnerId(String ownerId) {
     return ownerId.trim().replaceAll(RegExp(r'[^A-Za-z0-9_-]'), '_');
   }
 
-  /// Generates a compact, deterministic 16-char lowercase FNV-1a 64-bit hex hash.
-  /// Keeps filenames well under Android's 255-character limit regardless of URL length.
   static String _urlHash(String url) {
     final bytes = utf8.encode(url.trim());
     BigInt hash = BigInt.parse('cbf29ce484222325', radix: 16);
@@ -45,11 +43,22 @@ class PermanentAvatarStorage {
     return '${safeOwnerId}_${_urlHash(cleanUrl)}';
   }
 
+  static RegExp _ownerKeyRegex(String safeOwnerId) {
+    return RegExp('^${RegExp.escape('${safeOwnerId}_')}[0-9a-f]{16}\$');
+  }
+
+  static RegExp _ownerFileRegex(String safeOwnerId) {
+    return RegExp('^${RegExp.escape('${safeOwnerId}_')}[0-9a-f]{16}\\.jpg\$');
+  }
+
   static Future<Directory> _getAvatarDir() {
     if (_avatarDirCache != null) {
       return Future.value(_avatarDirCache!);
     }
-    _dirInitFuture ??= _initAvatarDir();
+    _dirInitFuture ??= _initAvatarDir().catchError((Object e) {
+      _dirInitFuture = null;
+      throw e;
+    });
     return _dirInitFuture!;
   }
 
@@ -64,7 +73,6 @@ class PermanentAvatarStorage {
     return avatarDir;
   }
 
-  /// Indexes all valid cached files on disk into memory for instant Frame-1 lookups.
   static Future<void> _indexExistingFiles(Directory dir) async {
     try {
       await for (final entity in dir.list(followLinks: false)) {
@@ -92,14 +100,12 @@ class PermanentAvatarStorage {
     } catch (_) {}
   }
 
-  /// Optional warm-up call (e.g., at app startup) so Frame-1 cache is ready even on the very first screen.
   static Future<void> warmUp() async {
     try {
       await _getAvatarDir();
     } catch (_) {}
   }
 
-  /// Synchronous 0ms Frame-1 lookup from memory (or cached directory path).
   static File? getCachedFileSync({
     required String userId,
     required String imageUrl,
@@ -113,21 +119,27 @@ class PermanentAvatarStorage {
     final cacheKey = _buildCacheKey(safeOwner, cleanUrl);
     final memFile = _memoryCache[cacheKey];
     if (memFile != null) {
-      return memFile;
+      try {
+        if (memFile.existsSync() && memFile.lengthSync() > 0) {
+          return memFile;
+        }
+      } catch (_) {}
+      _memoryCache.remove(cacheKey);
     }
 
     final dir = _avatarDirCache;
     if (dir != null) {
       final candidate = File('${dir.path}/$cacheKey.jpg');
-      if (candidate.existsSync() && candidate.lengthSync() > 0) {
-        _memoryCache[cacheKey] = candidate;
-        return candidate;
-      }
+      try {
+        if (candidate.existsSync() && candidate.lengthSync() > 0) {
+          _memoryCache[cacheKey] = candidate;
+          return candidate;
+        }
+      } catch (_) {}
     }
     return null;
   }
 
-  /// Synchronous Frame-1 lookup for a user's Cover Banner (`banner_<uid>`).
   static File? getCachedBannerSync({
     required String userId,
     required String imageUrl,
@@ -140,12 +152,20 @@ class PermanentAvatarStorage {
     );
   }
 
-  /// Returns an instant [ImageProvider] (local [FileImage] if cached, otherwise [NetworkImage] if valid URL).
   static ImageProvider? getImageProviderSync({
     required String ownerId,
     required String imageUrl,
+    bool isBanner = false,
   }) {
-    final cached = getCachedFileSync(userId: ownerId, imageUrl: imageUrl);
+    final cleanId = ownerId.trim();
+    if (cleanId.isEmpty) return null;
+    final resolvedOwnerId = (isBanner && !cleanId.startsWith(bannerPrefix))
+        ? '$bannerPrefix$cleanId'
+        : cleanId;
+    final cached = getCachedFileSync(
+      userId: resolvedOwnerId,
+      imageUrl: imageUrl,
+    );
     if (cached != null) return FileImage(cached);
     final cleanUrl = imageUrl.trim();
     if (_isValidHttpUrl(cleanUrl)) {
@@ -154,8 +174,6 @@ class PermanentAvatarStorage {
     return null;
   }
 
-  /// Returns the permanent local [File] for [userId] + [imageUrl], downloading & persisting it if needed.
-  /// Automatically deletes older cached files belonging to [userId] when the photo changes.
   static Future<File?> getOrDownloadAvatar({
     required String userId,
     required String imageUrl,
@@ -169,8 +187,13 @@ class PermanentAvatarStorage {
     final cacheKey = _buildCacheKey(safeOwner, cleanUrl);
 
     final memFile = _memoryCache[cacheKey];
-    if (memFile != null && await memFile.exists()) {
-      return memFile;
+    if (memFile != null) {
+      try {
+        if (await memFile.exists() && await memFile.length() > 0) {
+          return memFile;
+        }
+      } catch (_) {}
+      _memoryCache.remove(cacheKey);
     }
 
     final existingInFlight = _inFlight[cacheKey];
@@ -192,7 +215,6 @@ class PermanentAvatarStorage {
     }
   }
 
-  /// Downloads & permanently caches a Cover Banner under `banner_<userId>`.
   static Future<File?> getOrDownloadBanner({
     required String userId,
     required String imageUrl,
@@ -205,7 +227,6 @@ class PermanentAvatarStorage {
     );
   }
 
-  /// Fire-and-forget pre-cache helper for avatars.
   static Future<void> precacheAvatar({
     required String userId,
     required String imageUrl,
@@ -213,7 +234,6 @@ class PermanentAvatarStorage {
     await getOrDownloadAvatar(userId: userId, imageUrl: imageUrl);
   }
 
-  /// Fire-and-forget pre-cache helper for cover banners.
   static Future<void> precacheBanner({
     required String userId,
     required String imageUrl,
@@ -221,7 +241,6 @@ class PermanentAvatarStorage {
     await getOrDownloadBanner(userId: userId, imageUrl: imageUrl);
   }
 
-  /// Removes a single corrupted cached file and evicts it from memory.
   static Future<void> _invalidateCorruptedFile({
     required String userId,
     required String imageUrl,
@@ -238,23 +257,32 @@ class PermanentAvatarStorage {
           await file.delete();
         }
       } catch (_) {}
+      return;
     }
+
+    try {
+      final dir = await _getAvatarDir();
+      final candidate = File('${dir.path}/$cacheKey.jpg');
+      if (await candidate.exists()) {
+        await candidate.delete();
+      }
+    } catch (_) {}
   }
 
-  /// Clears all locally cached images for a specific ownerId (e.g., when photo is removed).
   static Future<void> clearOwnerCache(String ownerId) async {
     final safeOwner = _sanitizeOwnerId(ownerId);
     if (safeOwner.isEmpty) return;
 
-    final prefix = '${safeOwner}_';
-    _memoryCache.removeWhere((key, _) => key.startsWith(prefix));
+    final keyRegex = _ownerKeyRegex(safeOwner);
+    final fileRegex = _ownerFileRegex(safeOwner);
+    _memoryCache.removeWhere((key, _) => keyRegex.hasMatch(key));
 
     try {
       final dir = await _getAvatarDir();
       await for (final entity in dir.list(followLinks: false)) {
         if (entity is! File) continue;
         final fileName = entity.path.split(Platform.pathSeparator).last;
-        if (fileName.startsWith(prefix)) {
+        if (fileRegex.hasMatch(fileName)) {
           try {
             await entity.delete();
           } catch (_) {}
@@ -284,47 +312,76 @@ class PermanentAvatarStorage {
         } catch (_) {}
       }
 
-      final request = await _httpClient.getUrl(Uri.parse(cleanUrl));
+      final uri = Uri.tryParse(cleanUrl);
+      if (uri == null || uri.host.isEmpty) {
+        return null;
+      }
+
+      final request = await _httpClient.getUrl(uri);
       final response = await request.close();
 
-      if (response.statusCode == 200) {
-        final bytes = await response.fold<List<int>>(
-          <int>[],
-          (prev, element) => prev..addAll(element),
+      if (response.statusCode != 200) {
+        await response.drain<void>();
+        debugPrint(
+          'PermanentAvatarStorage HTTP ${response.statusCode} for $cleanUrl',
         );
+        return null;
+      }
 
-        if (bytes.isNotEmpty) {
-          // Atomic write via temporary file so partial writes never corrupt cache.
-          final tempFile = File('${targetFile.path}.tmp');
-          await tempFile.writeAsBytes(bytes, flush: true);
-          if (await targetFile.exists()) {
-            await targetFile.delete();
-          }
-          await tempFile.rename(targetFile.path);
+      final mimeType =
+          response.headers.contentType?.mimeType.toLowerCase() ?? '';
+      if (mimeType.isNotEmpty &&
+          !mimeType.startsWith('image/') &&
+          mimeType != 'application/octet-stream') {
+        await response.drain<void>();
+        debugPrint(
+          'PermanentAvatarStorage invalid MIME ($mimeType) for $cleanUrl',
+        );
+        return null;
+      }
 
-          // Delete older avatar/banner files strictly for this exact owner prefix.
-          final ownerPrefix = '${safeOwner}_';
-          _memoryCache.removeWhere(
-            (key, _) => key.startsWith(ownerPrefix) && key != cacheKey,
-          );
+      final bytesBuilder = BytesBuilder(copy: false);
+      await for (final chunk in response) {
+        bytesBuilder.add(chunk);
+      }
+      final bytes = bytesBuilder.takeBytes();
 
-          await for (final entity in dir.list(followLinks: false)) {
-            if (entity is! File) continue;
-            final fileName = entity.path.split(Platform.pathSeparator).last;
-            if (fileName.startsWith(ownerPrefix) &&
-                fileName.endsWith('.jpg') &&
-                fileName != targetFileName) {
-              try {
-                await entity.delete();
-              } catch (_) {}
-            }
-          }
+      if (bytes.isEmpty) {
+        return null;
+      }
 
-          _memoryCache[cacheKey] = targetFile;
-          return targetFile;
+      final tempFile = File('${targetFile.path}.tmp');
+      await tempFile.writeAsBytes(bytes, flush: true);
+      try {
+        await tempFile.rename(targetFile.path);
+      } catch (_) {
+        if (await targetFile.exists()) {
+          await targetFile.delete();
+        }
+        await tempFile.rename(targetFile.path);
+      }
+
+      final keyRegex = _ownerKeyRegex(safeOwner);
+      final fileRegex = _ownerFileRegex(safeOwner);
+      _memoryCache.removeWhere(
+        (key, _) => key != cacheKey && keyRegex.hasMatch(key),
+      );
+
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is! File) continue;
+        final fileName = entity.path.split(Platform.pathSeparator).last;
+        if (fileName != targetFileName && fileRegex.hasMatch(fileName)) {
+          try {
+            await entity.delete();
+          } catch (_) {}
         }
       }
-    } catch (_) {}
+
+      _memoryCache[cacheKey] = targetFile;
+      return targetFile;
+    } catch (e) {
+      debugPrint('PermanentAvatarStorage download error for $cleanUrl: $e');
+    }
     return null;
   }
 }
@@ -355,12 +412,12 @@ class PermanentProfileAvatar extends StatefulWidget {
 
 class _PermanentProfileAvatarState extends State<PermanentProfileAvatar> {
   File? _localFile;
-  bool _imageLoadFailed = false;
+  bool _localFileFailed = false;
+  bool _networkFailed = false;
 
   @override
   void initState() {
     super.initState();
-    // 0ms synchronous Frame-1 lookup to prevent any blank avatar flicker.
     _localFile = PermanentAvatarStorage.getCachedFileSync(
       userId: widget.userId,
       imageUrl: widget.imageUrl,
@@ -371,14 +428,20 @@ class _PermanentProfileAvatarState extends State<PermanentProfileAvatar> {
   @override
   void didUpdateWidget(covariant PermanentProfileAvatar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.imageUrl != widget.imageUrl ||
-        oldWidget.userId != widget.userId) {
-      _imageLoadFailed = false;
-      _localFile = PermanentAvatarStorage.getCachedFileSync(
-        userId: widget.userId,
-        imageUrl: widget.imageUrl,
-      );
-      _resolveAvatar();
+    final bool sourceChanged = oldWidget.imageUrl != widget.imageUrl ||
+        oldWidget.userId != widget.userId;
+    final bool overrideChanged =
+        oldWidget.localOverrideFile?.path != widget.localOverrideFile?.path;
+    if (sourceChanged || overrideChanged) {
+      _localFileFailed = false;
+      _networkFailed = false;
+      if (sourceChanged) {
+        _localFile = PermanentAvatarStorage.getCachedFileSync(
+          userId: widget.userId,
+          imageUrl: widget.imageUrl,
+        );
+        _resolveAvatar();
+      }
     }
   }
 
@@ -405,10 +468,10 @@ class _PermanentProfileAvatarState extends State<PermanentProfileAvatar> {
       return;
     }
 
-    if (file != null && _localFile?.path != file.path) {
+    if (file != null && (_localFile?.path != file.path || _localFileFailed)) {
       setState(() {
         _localFile = file;
-        _imageLoadFailed = false;
+        _localFileFailed = false;
       });
     }
   }
@@ -457,12 +520,16 @@ class _PermanentProfileAvatarState extends State<PermanentProfileAvatar> {
     final bool hasValidUrl =
         cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://');
 
-    final File? activeFile = widget.localOverrideFile ?? _localFile;
+    final File? activeFile = !_localFileFailed
+        ? (widget.localOverrideFile ?? _localFile)
+        : null;
+    final bool usingNetwork =
+        activeFile == null && hasValidUrl && !_networkFailed;
 
     ImageProvider? imageProvider;
-    if (activeFile != null && !_imageLoadFailed) {
+    if (activeFile != null) {
       imageProvider = FileImage(activeFile);
-    } else if (hasValidUrl && !_imageLoadFailed) {
+    } else if (usingNetwork) {
       imageProvider = NetworkImage(cleanUrl);
     }
 
@@ -485,20 +552,32 @@ class _PermanentProfileAvatarState extends State<PermanentProfileAvatar> {
               fit: BoxFit.cover,
               gaplessPlayback: true,
               errorBuilder: (context, error, stackTrace) {
-                if (activeFile != null && widget.localOverrideFile == null) {
-                  PermanentAvatarStorage._invalidateCorruptedFile(
-                    userId: widget.userId,
-                    imageUrl: widget.imageUrl,
-                  );
-                }
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted && !_imageLoadFailed) {
-                    setState(() {
-                      _localFile = null;
-                      _imageLoadFailed = true;
-                    });
+                if (activeFile != null) {
+                  if (widget.localOverrideFile == null) {
+                    PermanentAvatarStorage._invalidateCorruptedFile(
+                      userId: widget.userId,
+                      imageUrl: widget.imageUrl,
+                    );
                   }
-                });
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted && !_localFileFailed) {
+                      setState(() {
+                        if (widget.localOverrideFile == null) {
+                          _localFile = null;
+                        }
+                        _localFileFailed = true;
+                      });
+                    }
+                  });
+                } else if (usingNetwork) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted && !_networkFailed) {
+                      setState(() {
+                        _networkFailed = true;
+                      });
+                    }
+                  });
+                }
                 return _buildFallback(diameter);
               },
             ),
@@ -539,7 +618,8 @@ class PermanentCoverBanner extends StatefulWidget {
 
 class _PermanentCoverBannerState extends State<PermanentCoverBanner> {
   File? _localFile;
-  bool _imageLoadFailed = false;
+  bool _localFileFailed = false;
+  bool _networkFailed = false;
 
   @override
   void initState() {
@@ -554,14 +634,20 @@ class _PermanentCoverBannerState extends State<PermanentCoverBanner> {
   @override
   void didUpdateWidget(covariant PermanentCoverBanner oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.imageUrl != widget.imageUrl ||
-        oldWidget.userId != widget.userId) {
-      _imageLoadFailed = false;
-      _localFile = PermanentAvatarStorage.getCachedBannerSync(
-        userId: widget.userId,
-        imageUrl: widget.imageUrl,
-      );
-      _resolveBanner();
+    final bool sourceChanged = oldWidget.imageUrl != widget.imageUrl ||
+        oldWidget.userId != widget.userId;
+    final bool overrideChanged =
+        oldWidget.localOverrideFile?.path != widget.localOverrideFile?.path;
+    if (sourceChanged || overrideChanged) {
+      _localFileFailed = false;
+      _networkFailed = false;
+      if (sourceChanged) {
+        _localFile = PermanentAvatarStorage.getCachedBannerSync(
+          userId: widget.userId,
+          imageUrl: widget.imageUrl,
+        );
+        _resolveBanner();
+      }
     }
   }
 
@@ -588,10 +674,10 @@ class _PermanentCoverBannerState extends State<PermanentCoverBanner> {
       return;
     }
 
-    if (file != null && _localFile?.path != file.path) {
+    if (file != null && (_localFile?.path != file.path || _localFileFailed)) {
       setState(() {
         _localFile = file;
-        _imageLoadFailed = false;
+        _localFileFailed = false;
       });
     }
   }
@@ -622,12 +708,16 @@ class _PermanentCoverBannerState extends State<PermanentCoverBanner> {
     final cleanUrl = widget.imageUrl.trim();
     final bool hasValidUrl =
         cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://');
-    final File? activeFile = widget.localOverrideFile ?? _localFile;
+    final File? activeFile = !_localFileFailed
+        ? (widget.localOverrideFile ?? _localFile)
+        : null;
+    final bool usingNetwork =
+        activeFile == null && hasValidUrl && !_networkFailed;
 
     ImageProvider? imageProvider;
-    if (activeFile != null && !_imageLoadFailed) {
+    if (activeFile != null) {
       imageProvider = FileImage(activeFile);
-    } else if (hasValidUrl && !_imageLoadFailed) {
+    } else if (usingNetwork) {
       imageProvider = NetworkImage(cleanUrl);
     }
 
@@ -647,22 +737,33 @@ class _PermanentCoverBannerState extends State<PermanentCoverBanner> {
                   fit: widget.fit,
                   gaplessPlayback: true,
                   errorBuilder: (context, error, stackTrace) {
-                    if (activeFile != null &&
-                        widget.localOverrideFile == null) {
-                      PermanentAvatarStorage._invalidateCorruptedFile(
-                        userId:
-                            '${PermanentAvatarStorage.bannerPrefix}${widget.userId}',
-                        imageUrl: widget.imageUrl,
-                      );
-                    }
-                    WidgetsBinding.instance.addPostFrameCallback((_) {
-                      if (mounted && !_imageLoadFailed) {
-                        setState(() {
-                          _localFile = null;
-                          _imageLoadFailed = true;
-                        });
+                    if (activeFile != null) {
+                      if (widget.localOverrideFile == null) {
+                        PermanentAvatarStorage._invalidateCorruptedFile(
+                          userId:
+                              '${PermanentAvatarStorage.bannerPrefix}${widget.userId.trim()}',
+                          imageUrl: widget.imageUrl,
+                        );
                       }
-                    });
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted && !_localFileFailed) {
+                          setState(() {
+                            if (widget.localOverrideFile == null) {
+                              _localFile = null;
+                            }
+                            _localFileFailed = true;
+                          });
+                        }
+                      });
+                    } else if (usingNetwork) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted && !_networkFailed) {
+                          setState(() {
+                            _networkFailed = true;
+                          });
+                        }
+                      });
+                    }
                     return _buildPlaceholder();
                   },
                 ),
