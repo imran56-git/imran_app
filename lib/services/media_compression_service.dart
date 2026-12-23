@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
@@ -22,8 +23,6 @@ class MediaCompressionService {
   static const Color _brandBlue = Color(0xFF1E4C7A);
   static const Color _accentBlue = Color(0xFF2563EB);
 
-  /// Shows a clean bottom sheet for choosing Camera or Gallery,
-  /// then crops, ultra-compresses to WebP, and uploads to Firebase Storage.
   static Future<String?> pickCropCompressAndUpload({
     required BuildContext context,
     required MediaUploadType uploadType,
@@ -49,18 +48,22 @@ class MediaCompressionService {
     );
   }
 
-  /// Directly picks from [source], crops, compresses to WebP, and uploads.
   static Future<String?> processAndUploadFromSource({
     required ImageSource source,
     required MediaUploadType uploadType,
     required String ownerId,
     void Function(double progress)? onUploadProgress,
   }) async {
+    final String cleanOwnerId = ownerId.trim();
+    if (cleanOwnerId.isEmpty) {
+      throw ArgumentError('Owner ID cannot be empty.');
+    }
+
     File? croppedFile;
     File? compressedFile;
+    StreamSubscription<TaskSnapshot>? progressSubscription;
 
     try {
-      // 1. Pick raw image (pre-capped at 2048px to avoid memory spikes on 100MP+ cameras)
       final XFile? picked = await _picker.pickImage(
         source: source,
         maxWidth: 2048,
@@ -70,7 +73,6 @@ class MediaCompressionService {
 
       if (picked == null) return null;
 
-      // 2. Smart Aspect-Ratio Crop (exports full 1:1 square for profile/group with circular guide)
       croppedFile = await _cropImage(
         sourcePath: picked.path,
         uploadType: uploadType,
@@ -78,18 +80,20 @@ class MediaCompressionService {
 
       if (croppedFile == null) return null;
 
-      // 3. Ultra-compress to WebP format on device
       compressedFile = await _compressToWebP(
         file: croppedFile,
         uploadType: uploadType,
       );
 
-      if (compressedFile == null) return null;
+      if (compressedFile == null || await compressedFile.length() <= 0) {
+        return null;
+      }
 
-      // 4. Upload to fixed path in Firebase Storage (automatically overwrites old file)
+      final int timestamp = DateTime.now().millisecondsSinceEpoch;
       final String storagePath = _buildStoragePath(
         uploadType: uploadType,
-        ownerId: ownerId,
+        ownerId: cleanOwnerId,
+        timestamp: timestamp,
       );
 
       final Reference ref = _storage.ref().child(storagePath);
@@ -97,7 +101,7 @@ class MediaCompressionService {
         contentType: 'image/webp',
         cacheControl: 'public, max-age=86400',
         customMetadata: {
-          'ownerId': ownerId,
+          'ownerId': cleanOwnerId,
           'uploadType': uploadType.name,
           'updatedAt': DateTime.now().toIso8601String(),
         },
@@ -106,37 +110,30 @@ class MediaCompressionService {
       final UploadTask uploadTask = ref.putFile(compressedFile, metadata);
 
       if (onUploadProgress != null) {
-        uploadTask.snapshotEvents.listen((TaskSnapshot snapshot) {
-          if (snapshot.totalBytes > 0) {
-            final double progress =
-                snapshot.bytesTransferred / snapshot.totalBytes;
-            onUploadProgress(progress.clamp(0.0, 1.0));
-          }
-        });
+        progressSubscription = uploadTask.snapshotEvents.listen(
+          (TaskSnapshot snapshot) {
+            if (snapshot.totalBytes > 0) {
+              final double progress =
+                  snapshot.bytesTransferred / snapshot.totalBytes;
+              onUploadProgress(progress.clamp(0.0, 1.0));
+            }
+          },
+          onError: (_) {},
+        );
       }
 
       final TaskSnapshot completedSnapshot = await uploadTask;
-      final String rawDownloadUrl =
-          await completedSnapshot.ref.getDownloadURL();
-
-      // Append timestamp query parameter to bust local image cache on immediate update
-      final String separator = rawDownloadUrl.contains('?') ? '&' : '?';
-      final String freshUrl =
-          '$rawDownloadUrl${separator}v=${DateTime.now().millisecondsSinceEpoch}';
-
-      return freshUrl;
+      return await completedSnapshot.ref.getDownloadURL();
     } catch (e) {
       debugPrint('MediaCompressionService Error: $e');
       rethrow;
     } finally {
-      // Clean up temporary cache files on device
+      await progressSubscription?.cancel();
       _safeDeleteTempFile(croppedFile);
       _safeDeleteTempFile(compressedFile);
     }
   }
 
-  /// Crops image with circular visual guide for profile/group (saving full 1:1 square)
-  /// and wide 12:5 frame for cover banners.
   static Future<File?> _cropImage({
     required String sourcePath,
     required MediaUploadType uploadType,
@@ -178,21 +175,21 @@ class MediaCompressionService {
     return File(cropped.path);
   }
 
-  /// Compresses image to crisp HD WebP (~50-80 KB for square, ~70-120 KB for banner).
   static Future<File?> _compressToWebP({
     required File file,
     required MediaUploadType uploadType,
   }) async {
     final Directory tempDir = await getTemporaryDirectory();
+    final int now = DateTime.now().millisecondsSinceEpoch;
     final String targetPath =
-        '${tempDir.path}/fybtt_${uploadType.name}_${DateTime.now().millisecondsSinceEpoch}.webp';
+        '${tempDir.path}/fybtt_${uploadType.name}_$now.webp';
 
     final bool isBanner = uploadType == MediaUploadType.banner;
     final int targetWidth = isBanner ? 1200 : 800;
     final int targetHeight = isBanner ? 500 : 800;
     const int initialQuality = 80;
 
-    XFile? result = await FlutterImageCompress.compressAndGetFile(
+    final XFile? result = await FlutterImageCompress.compressAndGetFile(
       file.absolute.path,
       targetPath,
       minWidth: targetWidth,
@@ -206,11 +203,10 @@ class MediaCompressionService {
 
     File compressed = File(result.path);
 
-    // Secondary pass if file is still larger than 140 KB
     final int sizeInBytes = await compressed.length();
     if (sizeInBytes > 140 * 1024) {
       final String secondPassPath =
-          '${tempDir.path}/fybtt_${uploadType.name}_opt_${DateTime.now().millisecondsSinceEpoch}.webp';
+          '${tempDir.path}/fybtt_${uploadType.name}_opt_$now.webp';
       final XFile? secondResult = await FlutterImageCompress.compressAndGetFile(
         compressed.absolute.path,
         secondPassPath,
@@ -221,27 +217,32 @@ class MediaCompressionService {
         keepExif: false,
       );
       if (secondResult != null) {
-        _safeDeleteTempFile(compressed);
-        compressed = File(secondResult.path);
+        final File secondFile = File(secondResult.path);
+        if (await secondFile.length() > 0) {
+          _safeDeleteTempFile(compressed);
+          compressed = secondFile;
+        } else {
+          _safeDeleteTempFile(secondFile);
+        }
       }
     }
 
     return compressed;
   }
 
-  /// Fixed storage paths so each new upload overwrites the previous file.
   static String _buildStoragePath({
     required MediaUploadType uploadType,
     required String ownerId,
+    required int timestamp,
   }) {
     final String cleanId = ownerId.trim();
     switch (uploadType) {
       case MediaUploadType.profile:
-        return 'profile_images/$cleanId/profile.webp';
+        return 'profile_images/$cleanId/profile_$timestamp.webp';
       case MediaUploadType.banner:
-        return 'cover_banners/$cleanId/cover.webp';
+        return 'cover_banners/$cleanId/cover_$timestamp.webp';
       case MediaUploadType.groupIcon:
-        return 'group_icons/$cleanId/icon.webp';
+        return 'group_icons/$cleanId/icon_$timestamp.webp';
     }
   }
 
@@ -253,7 +254,6 @@ class MediaCompressionService {
     } catch (_) {}
   }
 
-  /// Clean modal bottom sheet to select Camera or Gallery.
   static Future<ImageSource?> showImageSourceSheet({
     required BuildContext context,
     String title = 'Select Photo Source',
