@@ -1,6 +1,8 @@
+import 'dart:io';
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'permanent_avatar.dart';
 
 class ImageViewer extends StatefulWidget {
   final String imageUrl;
@@ -9,6 +11,9 @@ class ImageViewer extends StatefulWidget {
   final String? heroTag;
   final bool isGroup;
   final VoidCallback? onEditPressed;
+  final String? ownerId;
+  final bool isBanner;
+  final File? localFile;
 
   const ImageViewer({
     super.key,
@@ -18,6 +23,9 @@ class ImageViewer extends StatefulWidget {
     this.heroTag,
     this.isGroup = false,
     this.onEditPressed,
+    this.ownerId,
+    this.isBanner = false,
+    this.localFile,
   });
 
   static Future<void> open(
@@ -28,6 +36,9 @@ class ImageViewer extends StatefulWidget {
     String? heroTag,
     bool isGroup = false,
     VoidCallback? onEditPressed,
+    String? ownerId,
+    bool isBanner = false,
+    File? localFile,
   }) {
     HapticFeedback.lightImpact();
     return Navigator.of(context).push(
@@ -46,6 +57,9 @@ class ImageViewer extends StatefulWidget {
               heroTag: heroTag,
               isGroup: isGroup,
               onEditPressed: onEditPressed,
+              ownerId: ownerId,
+              isBanner: isBanner,
+              localFile: localFile,
             ),
           );
         },
@@ -64,6 +78,8 @@ class _ImageViewerState extends State<ImageViewer>
   late AnimationController _zoomAnimController;
   Animation<Matrix4>? _zoomAnimation;
 
+  File? _resolvedLocalFile;
+  bool _localFileFailed = false;
   double _verticalDragOffset = 0.0;
   bool _isZoomed = false;
 
@@ -71,9 +87,17 @@ class _ImageViewerState extends State<ImageViewer>
   static const Color _brandBlue = Color(0xFF1E4C7A);
   static const Color _accentBlue = Color(0xFF2563EB);
 
+  bool get _isBannerMode {
+    if (widget.isBanner) return true;
+    final sub = widget.subtitle?.trim().toLowerCase() ?? '';
+    return sub.contains('banner') || sub.contains('cover');
+  }
+
   @override
   void initState() {
     super.initState();
+    _resolvedLocalFile = _resolveInitialLocalFile();
+
     _zoomAnimController = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 220),
@@ -91,6 +115,51 @@ class _ImageViewerState extends State<ImageViewer>
         setState(() => _isZoomed = zoomed);
       }
     });
+  }
+
+  File? _resolveDirectLocalPath(String raw) {
+    try {
+      if (raw.startsWith('file://')) {
+        final file = File.fromUri(Uri.parse(raw));
+        if (file.existsSync() && file.lengthSync() > 0) return file;
+      } else if (raw.startsWith('/')) {
+        final file = File(raw);
+        if (file.existsSync() && file.lengthSync() > 0) return file;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  File? _resolveInitialLocalFile() {
+    final providedFile = widget.localFile;
+    if (providedFile != null) {
+      try {
+        if (providedFile.existsSync() && providedFile.lengthSync() > 0) {
+          return providedFile;
+        }
+      } catch (_) {}
+    }
+
+    final cleanUrl = widget.imageUrl.trim();
+    final directFile = _resolveDirectLocalPath(cleanUrl);
+    if (directFile != null) {
+      return directFile;
+    }
+
+    final cleanOwnerId = widget.ownerId?.trim() ?? '';
+    if (cleanOwnerId.isNotEmpty && cleanUrl.isNotEmpty) {
+      return _isBannerMode
+          ? PermanentAvatarStorage.getCachedBannerSync(
+              userId: cleanOwnerId,
+              imageUrl: cleanUrl,
+            )
+          : PermanentAvatarStorage.getCachedFileSync(
+              userId: cleanOwnerId,
+              imageUrl: cleanUrl,
+            );
+    }
+
+    return null;
   }
 
   @override
@@ -130,19 +199,107 @@ class _ImageViewerState extends State<ImageViewer>
   String _getInitials(String name) {
     final cleaned = name.trim();
     if (cleaned.isEmpty) return widget.isGroup ? 'G' : 'U';
-    final parts = cleaned.split(RegExp(r'\s+'));
-    if (parts.length == 1) {
-      return parts[0].substring(0, 1).toUpperCase();
+    final parts =
+        cleaned.split(RegExp(r'\s+')).where((p) => p.isNotEmpty).toList();
+    if (parts.isEmpty) return widget.isGroup ? 'G' : 'U';
+    final first = String.fromCharCode(parts.first.runes.first).toUpperCase();
+    if (parts.length == 1) return first;
+    final last = String.fromCharCode(parts.last.runes.first).toUpperCase();
+    return '$first$last';
+  }
+
+  Widget _buildImageContent(
+    double screenWidth,
+    double maxHeight,
+    String cleanUrl,
+    bool hasValidHttpUrl,
+  ) {
+    final bool bannerMode = _isBannerMode;
+    final File? localFile = !_localFileFailed ? _resolvedLocalFile : null;
+
+    Widget wrapMedia(Widget child) {
+      if (bannerMode) {
+        return ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: screenWidth,
+            maxHeight: maxHeight,
+          ),
+          child: SizedBox(
+            width: screenWidth,
+            child: child,
+          ),
+        );
+      }
+      return SizedBox(
+        width: screenWidth,
+        height: screenWidth,
+        child: child,
+      );
     }
-    return '${parts.first[0]}${parts.last[0]}'.toUpperCase();
+
+    if (localFile != null) {
+      return wrapMedia(
+        Image.file(
+          localFile,
+          fit: bannerMode ? BoxFit.contain : BoxFit.cover,
+          width: screenWidth,
+          height: bannerMode ? null : screenWidth,
+          gaplessPlayback: true,
+          errorBuilder: (context, error, stackTrace) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (mounted && !_localFileFailed) {
+                setState(() => _localFileFailed = true);
+              }
+            });
+            return hasValidHttpUrl
+                ? _buildLoadingBox(screenWidth, bannerMode)
+                : _buildFallback(screenWidth, bannerMode);
+          },
+        ),
+      );
+    }
+
+    if (hasValidHttpUrl) {
+      return wrapMedia(
+        CachedNetworkImage(
+          imageUrl: cleanUrl,
+          fit: bannerMode ? BoxFit.contain : BoxFit.cover,
+          width: screenWidth,
+          height: bannerMode ? null : screenWidth,
+          fadeInDuration: const Duration(milliseconds: 120),
+          placeholder: (context, url) =>
+              _buildLoadingBox(screenWidth, bannerMode),
+          errorWidget: (context, url, error) =>
+              _buildFallback(screenWidth, bannerMode),
+        ),
+      );
+    }
+
+    return _buildFallback(screenWidth, bannerMode);
+  }
+
+  Widget _buildLoadingBox(double screenWidth, bool bannerMode) {
+    return Container(
+      width: screenWidth,
+      height: bannerMode ? screenWidth * (5 / 12) : screenWidth,
+      color: const Color(0xFF111827),
+      child: const Center(
+        child: CircularProgressIndicator(
+          color: Colors.white,
+          strokeWidth: 2.5,
+        ),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final double screenWidth = MediaQuery.of(context).size.width;
+    final Size screenSize = MediaQuery.of(context).size;
+    final double screenWidth = screenSize.width;
+    final double maxBannerHeight = screenSize.height * 0.72;
     final String cleanUrl = widget.imageUrl.trim();
-    final bool hasValidImage = cleanUrl.isNotEmpty &&
-        (cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://'));
+    final bool hasValidHttpUrl =
+        cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://');
 
     final double dragProgress =
         (_verticalDragOffset.abs() / 220.0).clamp(0.0, 1.0);
@@ -168,7 +325,9 @@ class _ImageViewerState extends State<ImageViewer>
           children: [
             Text(
               widget.title.trim().isEmpty
-                  ? (widget.isGroup ? 'Group Icon' : 'Profile Photo')
+                  ? (widget.isGroup
+                      ? 'Group Icon'
+                      : (_isBannerMode ? 'Cover Banner' : 'Profile Photo'))
                   : widget.title.trim(),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
@@ -245,31 +404,11 @@ class _ImageViewerState extends State<ImageViewer>
                   maxScale: 4.0,
                   clipBehavior: Clip.none,
                   child: _buildHeroWrapper(
-                    child: SizedBox(
-                      width: screenWidth,
-                      height: screenWidth,
-                      child: hasValidImage
-                          ? CachedNetworkImage(
-                              imageUrl: cleanUrl,
-                              fit: BoxFit.cover,
-                              width: screenWidth,
-                              height: screenWidth,
-                              fadeInDuration: const Duration(milliseconds: 120),
-                              placeholder: (context, url) => Container(
-                                width: screenWidth,
-                                height: screenWidth,
-                                color: const Color(0xFF111827),
-                                child: const Center(
-                                  child: CircularProgressIndicator(
-                                    color: Colors.white,
-                                    strokeWidth: 2.5,
-                                  ),
-                                ),
-                              ),
-                              errorWidget: (context, url, error) =>
-                                  _buildFallbackAvatar(screenWidth),
-                            )
-                          : _buildFallbackAvatar(screenWidth),
+                    child: _buildImageContent(
+                      screenWidth,
+                      maxBannerHeight,
+                      cleanUrl,
+                      hasValidHttpUrl,
                     ),
                   ),
                 ),
@@ -294,7 +433,43 @@ class _ImageViewerState extends State<ImageViewer>
     return child;
   }
 
-  Widget _buildFallbackAvatar(double size) {
+  Widget _buildFallback(double size, bool bannerMode) {
+    if (bannerMode) {
+      return Container(
+        width: size,
+        height: size * (5 / 12),
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            colors: [
+              _primaryNavy,
+              _brandBlue,
+            ],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+        ),
+        child: const Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              Icons.panorama_outlined,
+              size: 48,
+              color: Colors.white70,
+            ),
+            SizedBox(height: 8),
+            Text(
+              'Cover banner unavailable',
+              style: TextStyle(
+                color: Colors.white70,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Container(
       width: size,
       height: size,
