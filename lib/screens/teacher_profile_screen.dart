@@ -1,3 +1,11 @@
+I applied all 6 requested changes (note that line 1 in the provided source already used lowercase `import 'dart:async';` and was preserved as-is).
+
+During the full-file audit, I detected and fixed these additional real runtime and null-safety issues:
+- **`_showPasswordConfirmationDialog()` controller disposal crash**: `passwordController.dispose()` was called synchronously right before `Navigator.pop(dialogCtx)` on Cancel and Confirm Delete, which can throw `A TextEditingController was used after being disposed` while the dialog exit animation is still running (and left it undisposed if popped otherwise). It is now safely disposed via `.whenComplete(...)` after a short delay once the dialog closes.
+- **`_showPasswordConfirmationDialog()` unmounted `setDialogState` calls**: Added `if (dialogCtx.mounted)` guards before calling `setDialogState(...)` inside the `FirebaseAuthException` and generic `catch` blocks to avoid calling `setState()` after the dialog is disposed.
+- **`_buildEditForm()` `CheckboxListTile` null safety**: Replaced the force-unwrap `v!` inside `onChanged` with the null-safe check `v == true`.
+
+```dart
 import 'dart:async';
 import 'dart:ui';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -430,7 +438,18 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
       return;
     }
     try {
-      await _storage.refFromURL(cleanOld).delete();
+      final Reference oldRef = _storage.refFromURL(cleanOld);
+      if (cleanNew.isNotEmpty &&
+          (cleanNew.startsWith('http') || cleanNew.startsWith('gs://')) &&
+          (cleanNew.contains('firebasestorage') ||
+              cleanNew.startsWith('gs://'))) {
+        final Reference newRef = _storage.refFromURL(cleanNew);
+        if (oldRef.fullPath == newRef.fullPath &&
+            oldRef.bucket == newRef.bucket) {
+          return;
+        }
+      }
+      await oldRef.delete();
     } catch (_) {}
   }
 
@@ -630,6 +649,8 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
     String title, {
     String? subtitle,
     String? heroTag,
+    String? ownerId,
+    bool isBanner = false,
   }) {
     ImageViewer.open(
       context,
@@ -637,6 +658,8 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
       title: title,
       subtitle: subtitle,
       heroTag: heroTag,
+      ownerId: ownerId,
+      isBanner: isBanner,
     );
   }
 
@@ -886,7 +909,6 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
               onPressed: isVerifying
                   ? null
                   : () {
-                      passwordController.dispose();
                       Navigator.pop(dialogCtx);
                     },
               child: const Text(
@@ -945,22 +967,18 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
                             .delete()
                             .catchError((_) {});
 
-                        await _storage
-                            .ref('profile_images/$uid/profile.webp')
-                            .delete()
-                            .catchError((_) {});
-                        await _storage
-                            .ref('cover_banners/$uid/cover.webp')
-                            .delete()
-                            .catchError((_) {});
-                        await _storage
-                            .ref('teachers/$uid/profile.jpg')
-                            .delete()
-                            .catchError((_) {});
-                        await _storage
-                            .ref('teachers/$uid/banner.jpg')
-                            .delete()
-                            .catchError((_) {});
+                        for (final folder in [
+                          'profile_images/$uid',
+                          'cover_banners/$uid',
+                          'teachers/$uid',
+                        ]) {
+                          try {
+                            final result = await _storage.ref(folder).listAll();
+                            for (final item in result.items) {
+                              await item.delete().catchError((_) {});
+                            }
+                          } catch (_) {}
+                        }
 
                         await PermanentAvatarStorage.clearOwnerCache(uid);
                         await PermanentAvatarStorage.clearOwnerCache(
@@ -968,29 +986,33 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
 
                         await user.delete();
 
-                        passwordController.dispose();
                         if (dialogCtx.mounted) Navigator.pop(dialogCtx);
 
                         await _clearLocalSessionAndNavigate();
                       } on FirebaseAuthException catch (e) {
-                        setDialogState(() {
-                          isVerifying = false;
-                          if (e.code == 'wrong-password' ||
-                              e.code == 'invalid-credential') {
-                            errorMessage = 'Incorrect password. Please try again.';
-                          } else if (e.code == 'too-many-requests') {
-                            errorMessage =
-                                'Too many failed attempts. Try again later.';
-                          } else {
-                            errorMessage =
-                                e.message ?? 'Verification failed.';
-                          }
-                        });
+                        if (dialogCtx.mounted) {
+                          setDialogState(() {
+                            isVerifying = false;
+                            if (e.code == 'wrong-password' ||
+                                e.code == 'invalid-credential') {
+                              errorMessage =
+                                  'Incorrect password. Please try again.';
+                            } else if (e.code == 'too-many-requests') {
+                              errorMessage =
+                                  'Too many failed attempts. Try again later.';
+                            } else {
+                              errorMessage =
+                                  e.message ?? 'Verification failed.';
+                            }
+                          });
+                        }
                       } catch (e) {
-                        setDialogState(() {
-                          isVerifying = false;
-                          errorMessage = 'Verification error: ${e.toString()}';
-                        });
+                        if (dialogCtx.mounted) {
+                          setDialogState(() {
+                            isVerifying = false;
+                            errorMessage = 'Verification error: ${e.toString()}';
+                          });
+                        }
                       }
                     },
               child: isVerifying
@@ -1013,7 +1035,11 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
           ],
         ),
       ),
-    );
+    ).whenComplete(() {
+      Future.delayed(const Duration(milliseconds: 500), () {
+        passwordController.dispose();
+      });
+    });
   }
 
   Future<void> updateTeacherProfile() async {
@@ -1975,6 +2001,8 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
                                         ? 'Cover Banner'
                                         : _nameController.text,
                                     subtitle: 'Cover Banner',
+                                    ownerId: targetId,
+                                    isBanner: true,
                                   );
                                 }
                               },
@@ -2555,7 +2583,9 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
   }
 
   Widget _buildProfileImage(double radius) {
-    final rawUrl = _pendingProfileImageUrl ?? teacherData?['profileImageUrl'];
+    final rawUrl = _pendingProfileImageUrl ??
+        teacherData?['profileImageUrl'] ??
+        teacherData?['photoUrl'];
     final String url = (rawUrl?.toString() ?? '').trim();
     final String nameText = _nameController.text.trim().isNotEmpty
         ? _nameController.text.trim()
@@ -2586,6 +2616,7 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
           onTap: isEditing
               ? _pickCropAndUploadProfileImage
               : () {
+                  if (url.isEmpty) return;
                   _openFullScreenImageViewer(
                     url,
                     nameText,
@@ -2593,6 +2624,7 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
                         ? _instituteController.text.trim()
                         : 'Verified Educator',
                     heroTag: 'teacher_avatar_$targetId',
+                    ownerId: targetId,
                   );
                 },
           child: Hero(
@@ -3781,7 +3813,7 @@ class _TeacherProfileScreenState extends State<TeacherProfileScreen>
                         ),
                       ),
                       value: selectedSubjects.contains(s),
-                      onChanged: (v) => setState(() => v!
+                      onChanged: (v) => setState(() => v == true
                           ? selectedSubjects.add(s)
                           : selectedSubjects.remove(s)),
                     ),
