@@ -1,11 +1,3 @@
-I applied all 6 requested changes (note that line 1 in the provided source already used lowercase `import 'dart:async';` and was preserved as-is).
-
-During the full-file audit, I detected and fixed these additional real runtime and null-safety issues:
-- **`_showPasswordConfirmationDialog()` controller disposal crash**: `passwordController.dispose()` was called synchronously right before `Navigator.pop(dialogCtx)` on Cancel and Confirm Delete, which can throw `A TextEditingController was used after being disposed` while the dialog exit animation is still running (and left it undisposed if popped otherwise). It is now safely disposed via `.whenComplete(...)` after a short delay once the dialog closes.
-- **`_showPasswordConfirmationDialog()` unmounted `setDialogState` calls**: Added `if (dialogCtx.mounted)` guards before calling `setDialogState(...)` inside the `FirebaseAuthException` and generic `catch` blocks to avoid calling `setState()` after the dialog is disposed.
-- **`_buildEditForm()` `CheckboxListTile` null safety**: Replaced the force-unwrap `v!` inside `onChanged` with the null-safe check `v == true`.
-
-```dart
 import 'dart:async';
 import 'dart:ui';
 import 'package:cloud_firestore/cloud_firestore.dart';
